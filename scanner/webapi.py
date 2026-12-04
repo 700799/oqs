@@ -9,7 +9,9 @@ Bot and abuse controls, in the order they are applied to a scan request:
   3. per-visitor and global rate limits
   4. proof of work: the browser must solve a signed, single-use, short-lived
      puzzle (about a second of CPU) before each scan
-  5. optional Cloudflare Turnstile, when TURNSTILE_SECRET/TURNSTILE_SITE_KEY are set
+  5. CAPTCHA: the visitor types the characters from a generated image
+     (scanner/captcha.py), or passes Cloudflare Turnstile instead when
+     TURNSTILE_SECRET/TURNSTILE_SITE_KEY are set
   6. the scanner's own rules: public addresses only, results cached 30 minutes
 
 Environment:
@@ -31,10 +33,11 @@ import urllib.parse
 import urllib.request
 from collections import deque
 
+from . import captcha
 from . import scan as scan_module
 from .scan import denied, family, parse_target, port_allowed, target_key
 
-CHALLENGE_TTL = 180          # seconds a puzzle stays valid
+CHALLENGE_TTL = 600          # seconds a puzzle and CAPTCHA image stay valid
 CACHE_TTL = 30 * 60          # seconds a result is reused
 VISITOR_LIMIT = (5, 300)     # scans per visitor per window (seconds)
 GLOBAL_LIMIT = (40, 300)     # scans overall per window
@@ -151,9 +154,14 @@ def handle(method, headers, body, client_ip, scanner=None):
     cfg = _config()
     if method == "GET":
         # Page asks: is instant scanning available, and what must I solve?
-        return 200, {"instant": True, "challenge": new_challenge(), "difficulty": cfg["difficulty"],
-                     "protocols": cfg["protocols"], "cache_minutes": CACHE_TTL // 60,
-                     "turnstile_sitekey": cfg["turnstile_sitekey"] if cfg["turnstile_secret"] else ""}
+        info = {"instant": True, "challenge": new_challenge(), "difficulty": cfg["difficulty"],
+                "protocols": cfg["protocols"], "cache_minutes": CACHE_TTL // 60,
+                "valid_seconds": CHALLENGE_TTL, "turnstile_sitekey": "", "captcha_id": "", "captcha_image": ""}
+        if cfg["turnstile_secret"] and cfg["turnstile_sitekey"]:
+            info["turnstile_sitekey"] = cfg["turnstile_sitekey"]
+        else:
+            info["captcha_id"], info["captcha_image"] = captcha.create(_secret)
+        return 200, info
     if method != "POST":
         return 405, {"error": "Method not allowed."}
     if not _same_origin(headers):
@@ -188,8 +196,14 @@ def handle(method, headers, body, client_ip, scanner=None):
     problem = check_work(data.get("challenge"), data.get("nonce"), cfg["difficulty"], now)
     if problem:
         return 403, {"error": problem}
-    if cfg["turnstile_secret"] and not _turnstile_ok(cfg["turnstile_secret"], str(data.get("token", ""))[:2048], client_ip):
-        return 403, {"error": "Human verification failed. Reload the page and try again."}
+    if cfg["turnstile_secret"] and cfg["turnstile_sitekey"]:
+        if not _turnstile_ok(cfg["turnstile_secret"], str(data.get("token", ""))[:2048], client_ip):
+            return 403, {"error": "Human verification failed. Reload the page and try again."}
+    else:
+        # One guess per image: the proof-of-work puzzle issued with it is already spent.
+        problem = captcha.verify(_secret, data.get("captcha_id"), data.get("captcha"), CHALLENGE_TTL, now)
+        if problem:
+            return 403, {"error": problem, "captcha_failed": True}
     if _over_limit("all", GLOBAL_LIMIT, now):
         return 429, {"error": "The scanner is busy. Try again in a few minutes."}
 
