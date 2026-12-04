@@ -105,12 +105,57 @@ A classical certificate does not cost a grade below A+: public CAs do not issue
 ML-DSA certificates yet, and forged authentication cannot be applied
 retroactively to recorded traffic the way broken key exchange can.
 
+## One-click scanning for visitors (optional)
+
+Out of the box only project members can start a scan. To let any visitor type
+a host and press **Scan**, deploy the small gateway in `worker/` (a Cloudflare
+Worker; the free plan is enough). It is the only thing that holds the GitLab
+trigger token, and it forwards a request only when all of these pass:
+
+1. the request comes from your Pages site's origin;
+2. a Cloudflare Turnstile check (CAPTCHA replacement) confirms a human;
+3. rate limits: 3 scans a minute per visitor, 20 a minute overall;
+4. the target is a real DNS name for an allowed protocol (TLS only by default;
+   no IP addresses, no paths).
+
+The scanner then applies its own limits (public addresses, standard ports,
+deny list, 30-minute cooldown per host). The page shows progress and opens the
+result when the pipeline has published it, usually one to two minutes later.
+
+Setup:
+
+1. **GitLab trigger token:** Settings > CI/CD > Pipeline trigger tokens > Add.
+   Note the token and the project ID (Settings > General).
+2. **Turnstile:** in the Cloudflare dashboard, Turnstile > Add widget, with your
+   Pages hostname (for example `yourname.gitlab.io`). Note the site key
+   (public) and secret key.
+3. **Deploy the gateway:**
+   ```sh
+   cd worker
+   # edit wrangler.toml: ALLOWED_ORIGIN, GITLAB_PROJECT_ID, GITLAB_REF
+   npx wrangler secret put TURNSTILE_SECRET
+   npx wrangler secret put GITLAB_TRIGGER_TOKEN
+   npx wrangler deploy          # prints the gateway URL
+   ```
+4. **Tell the site:** in GitLab, Settings > CI/CD > Variables, add
+   `SCAN_API_URL` (the gateway URL) and `TURNSTILE_SITE_KEY`. Neither is
+   secret. Run a pipeline; the Scan button is now live.
+
+`ALLOWED_ORIGIN` is the scheme and host only (`https://yourname.gitlab.io`),
+even when the site lives under a path. To let visitors scan SSH, IKE or mail
+servers too, set `PUBLIC_PROTOCOLS` in `wrangler.toml` (for example
+`tls,starttls,ssh`). To switch public scanning off, delete the two CI
+variables or revoke the trigger token.
+
+`node --test worker/test.mjs` runs the gateway's tests.
+
 ## Abuse controls
 
 Built into the scanner (all on in CI):
 
-* **Who can scan:** only people who can run pipelines in this project. The page
-  itself has no scan endpoint; visitors just read stored results.
+* **Who can scan:** only people who can run pipelines in this project, unless
+  you deploy the gateway above, which adds a human check and rate limits for
+  visitors.
 * **Public addresses only:** a target is refused unless it resolves to a globally
   routable IP, so the runner cannot be pointed at loopback, private ranges,
   link-local or cloud metadata addresses. The check is made on the address
@@ -134,7 +179,8 @@ GitLab settings worth applying:
 
 * Protect the default branch and set *Allowed to merge/push* to maintainers, so
   only they can run pipelines on it (and edit the limits above).
-* Do not create pipeline trigger tokens or embed any token in the page.
+* The only trigger token should be the one stored as a secret in the gateway.
+  Never put a token in the page or in a CI variable the page can read.
 * If the project is public, keep *Settings > General > Visibility > CI/CD* on
   "Only project members" so job logs are not public.
 
@@ -162,6 +208,7 @@ python -m unittest -v                                   # tests (loopback server
 ## Layout
 
 ```
+worker/               optional gateway for one-click public scans
 scanner/tlsprobe.py   ClientHello builder and server-flight parser
 scanner/scan.py       probe orchestration per host
 scanner/starttls.py   SMTP/IMAP/POP3/FTP/LDAP upgrade preambles

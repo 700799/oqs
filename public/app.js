@@ -341,25 +341,112 @@
     return scheme[0] === "tls" ? name : scheme[0] + "://" + name;
   }
 
+  // ---- one-click scanning through the gateway (when the report configures one) ----
+  var COOLDOWN_MIN = 30, POLL_MS = 10000, POLL_MAX_MS = 6 * 60 * 1000;
+  var direct = { api: null, widget: null, busy: false };
+
+  function setHelp(text, isError) {
+    var help = $("scan-help");
+    help.className = "help" + (isError ? " err" : "");
+    help.textContent = text || "";
+    return help;
+  }
+
+  function setupDirectScan(report) {
+    var api = report.scan_api || "", key = report.turnstile_sitekey || "";
+    if (!/^https:\/\/[a-z0-9.-]+(\/[\w\/.-]*)?$/i.test(api) || !/^[\w-]{10,80}$/.test(key)) return;
+    direct.api = api.replace(/\/$/, "");
+    window.pqTurnstileReady = function () {
+      direct.widget = window.turnstile.render("#scan-check", { sitekey: key, theme: "dark" });
+    };
+    var script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=pqTurnstileReady";
+    script.async = true;
+    document.head.appendChild(script);
+  }
+
+  function showTarget(target) {
+    state.text = ""; $("filter").value = ""; state.chip = "all";
+    renderSummary(); render();
+    history.replaceState(null, "", "#" + encodeURIComponent(target));
+    openHash();
+  }
+
+  function findResult(report, target) {
+    return (report.results || []).filter(function (r) { return r.target === target; })[0];
+  }
+
+  function waitForResult(target, since) {
+    var started = Date.now();
+    function tick() {
+      fetch("data/results.json", { cache: "no-store" })
+        .then(function (resp) { return resp.ok ? resp.json() : null; })
+        .catch(function () { return null; })
+        .then(function (report) {
+          var hit = report && findResult(report, target);
+          if (hit && new Date(hit.scanned_at).getTime() >= since - 5000) {
+            state.report = report;
+            direct.busy = false; $("scan-button").disabled = false;
+            setHelp("Scan of " + target + " finished.");
+            showTarget(target);
+            return;
+          }
+          if (Date.now() - started > POLL_MAX_MS) {
+            direct.busy = false; $("scan-button").disabled = false;
+            setHelp("No result arrived for " + target + ". The scanner refuses hosts that do not resolve to a public address or that use non-standard ports; otherwise try again later.", true);
+            return;
+          }
+          var secs = Math.round((Date.now() - started) / 1000);
+          setHelp("Scanning " + target + "... this usually takes one to two minutes (" + secs + " s so far). You can leave this page open.");
+          setTimeout(tick, POLL_MS);
+        });
+    }
+    tick();
+  }
+
+  function directScan(target) {
+    var existing = state.report && findResult(state.report, target);
+    if (existing && existing.status === "ok") {
+      var age = (Date.now() - new Date(existing.scanned_at).getTime()) / 60000;
+      if (age < COOLDOWN_MIN) {
+        setHelp(target + " was scanned " + Math.max(1, Math.round(age)) + " min ago; showing that result. It can be rescanned after " + COOLDOWN_MIN + " minutes.");
+        showTarget(target);
+        return;
+      }
+    }
+    var token = direct.widget != null && window.turnstile ? window.turnstile.getResponse(direct.widget) : "";
+    if (!token) { setHelp("Complete the verification below, then press Scan.", true); return; }
+    direct.busy = true; $("scan-button").disabled = true;
+    setHelp("Starting scan of " + target + "...");
+    fetch(direct.api + "/scan", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ target: target, token: token }) })
+      .then(function (resp) { return resp.json().catch(function () { return {}; }).then(function (data) { return { ok: resp.status === 202, data: data }; }); })
+      .then(function (out) {
+        window.turnstile.reset(direct.widget);  // tokens are single-use
+        if (!out.ok) throw new Error(out.data.error || "The scan could not be started.");
+        waitForResult(out.data.target || target, Date.now());
+      })
+      .catch(function (err) {
+        direct.busy = false; $("scan-button").disabled = false;
+        setHelp(err.message === "Failed to fetch" ? "Could not reach the scan service." : err.message, true);
+      });
+  }
+
   function onScan(ev) {
     ev.preventDefault();
-    var help = $("scan-help");
-    help.className = "help";
-    help.textContent = "";
+    if (direct.busy) return;
+    var help = setHelp("");
     var target = parseTarget($("scan-input").value);
     if (!target) {
-      help.className = "help err";
-      help.textContent = "Enter a public host such as example.com, example.com:8443, ssh://host, ike://vpn-host or smtp://mail-host:587.";
+      setHelp("Enter a public host such as example.com, example.com:8443, ssh://host, ike://vpn-host or smtp://mail-host:587.", true);
       return;
     }
+    if (direct.api) { directScan(target); return; }
     var existing = state.report && state.report.results.some(function (r) { return r.target === target; });
     var project = state.report && /^https:\/\//.test(state.report.project_url || "") ? state.report.project_url : null;
     if (existing) {
       help.appendChild(document.createTextNode("Already scanned, shown below. "));
-      state.text = ""; $("filter").value = ""; state.chip = "all"; renderSummary();
-      render();
-      history.replaceState(null, "", "#" + encodeURIComponent(target));
-      openHash();
+      showTarget(target);
     }
     if (project) {
       var url = project.replace(/\/$/, "") + "/-/pipelines/new?ref=" + encodeURIComponent(state.report.ref || "main") +
@@ -379,7 +466,7 @@
 
   fetch("data/results.json", { cache: "no-store" })
     .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
-    .then(function (report) { state.report = report; renderSummary(); render(); openHash(); })
+    .then(function (report) { state.report = report; setupDirectScan(report); renderSummary(); render(); openHash(); })
     .catch(function () {
       state.report = { results: [], project_url: "" };
       render();
