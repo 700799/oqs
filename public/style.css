@@ -133,3 +133,4 @@ td.mono { white-space: nowrap; }
 }
 .scan-check { margin-top: 12px; min-height: 0; }
 .scan button:disabled { opacity: .6; cursor: progress; }
+[hidden] { display: none !important; }

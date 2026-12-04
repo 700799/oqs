@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "public",
+  "functions": {
+    "api/scan.py": { "maxDuration": 60, "excludeFiles": "{tests,worker,.git}/**" }
+  }
+}

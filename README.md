@@ -12,7 +12,52 @@ signed with, and what software is serving them.
 | SSH | `ssh://host.example.com` | Key exchange methods, host keys, ciphers, MACs |
 | IPsec VPN gateways | `ike://vpn.example.com` | IKEv2 key exchanges, ML-KEM, PPK support |
 
-## How it works
+## Three ways to run it
+
+| Mode | What the visitor does | Result in | Needs |
+| --- | --- | --- | --- |
+| **Instant** (simplest) | Types a host, presses Scan | 5-30 seconds | Vercel, or any machine with Python (`serve.py`) |
+| GitLab Pages + gateway | Types a host, passes a human check, presses Scan | 1-2 minutes | GitLab project + Cloudflare Worker (`worker/`) |
+| GitLab Pages only | Members start scans from the pipeline form | 1-2 minutes | GitLab project |
+
+The page works out which mode it is in by itself.
+
+## Instant mode
+
+The page calls its own `/api/scan`, which runs the scanner and returns the
+result directly. Each visitor's recent scans are kept in their own browser;
+nothing is stored on the server.
+
+**Vercel:** import this repository as a Vercel project (no framework, no build
+command). `vercel.json` already serves `public/` and runs `api/scan.py`. Set
+the environment variable `SCAN_SECRET` to a long random string.
+
+**Your own machine or server:**
+
+```sh
+pip install -r requirements.txt
+python serve.py                 # http://127.0.0.1:8000
+```
+
+Bot and abuse protection in instant mode:
+
+* **Same-origin only:** requests that do not come from the page itself (scripts,
+  curl, other sites) are refused.
+* **Proof of work:** before every scan the browser must solve a signed,
+  single-use puzzle that expires in three minutes; about a second for a person,
+  expensive for anyone scanning in bulk. No account or third party needed.
+* **Rate limits:** 5 scans per visitor and 40 overall per five minutes.
+* **Optional human check:** set `TURNSTILE_SECRET` and `TURNSTILE_SITE_KEY` to
+  add Cloudflare Turnstile on top.
+* **Scanner rules:** public addresses and standard ports only, `denylist.txt`,
+  TLS only unless `PUBLIC_PROTOCOLS` says otherwise (`tls,starttls,ssh,ike`),
+  and a repeat scan of the same host within 30 minutes returns the cached result.
+
+Rate limits and the cache live in memory, so on serverless hosting they apply
+per running instance. For a hard limit, also add a rate-limit rule for
+`/api/scan` in the host's firewall (Vercel: Firewall > Rate limiting).
+
+## GitLab Pages mode: how it works
 
 GitLab Pages is static hosting, and a browser cannot open raw TLS connections,
 so the scan itself runs in this project's CI pipeline:
@@ -208,7 +253,10 @@ python -m unittest -v                                   # tests (loopback server
 ## Layout
 
 ```
-worker/               optional gateway for one-click public scans
+api/scan.py           instant-scan endpoint (Vercel function)
+serve.py              run page + instant scanning on one machine
+scanner/webapi.py     instant-scan API logic and bot controls
+worker/               optional gateway for one-click scans on GitLab Pages
 scanner/tlsprobe.py   ClientHello builder and server-flight parser
 scanner/scan.py       probe orchestration per host
 scanner/starttls.py   SMTP/IMAP/POP3/FTP/LDAP upgrade preambles

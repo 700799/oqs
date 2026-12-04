@@ -289,7 +289,7 @@
     shown.forEach(function (r) { box.appendChild(card(r)); });
     var empty = $("empty");
     empty.hidden = shown.length > 0;
-    empty.textContent = results.length ? "No sites match this filter." : "No scan results yet. Use the form above to scan a site.";
+    empty.textContent = results.length ? "No sites match this filter." : "No scan results yet. Enter a site above and press Scan.";
   }
 
   function openHash() {
@@ -302,6 +302,7 @@
   function renderSummary() {
     var results = state.report.results, counts = { pq: 0, classical: 0, error: 0 };
     results.forEach(function (r) { counts[category(r)]++; });
+    $("summary").hidden = $("chips").hidden = !results.length;
     var box = $("summary");
     box.textContent = "";
     [[results.length, "sites scanned"], [counts.pq, "with post-quantum key exchange"],
@@ -315,7 +316,10 @@
       b.addEventListener("click", function () { state.chip = c[0]; renderSummary(); render(); });
       chips.appendChild(b);
     });
-    $("foot-meta").textContent = "Last scan " + fmtDate(state.report.generated_at) + " · pq-scan " + (state.report.scanner_version || "");
+    $("foot-meta").textContent = state.report.generated_at
+      ? "Last scan " + fmtDate(state.report.generated_at) + " · pq-scan " + (state.report.scanner_version || "")
+      : (state.instant ? "Your recent scans are kept in this browser only." : "");
+    $("foot-json").hidden = !state.report.generated_at;
     if (/^https:\/\//.test(state.report.project_url || "")) {
       $("foot-src").href = state.report.project_url;
       $("foot-src").hidden = false;
@@ -432,6 +436,95 @@
       });
   }
 
+  // ---- instant scanning: the site itself has /api/scan (Vercel or serve.py) ----
+  var instant = { on: false, sitekey: "", protocols: ["tls"] };
+  var STORE_KEY = "pqscan.results.v1";
+
+  function loadSaved() {
+    try {
+      var list = JSON.parse(localStorage.getItem(STORE_KEY) || "[]");
+      return Array.isArray(list) ? list.filter(function (r) { return r && typeof r.target === "string"; }) : [];
+    } catch (e) { return []; }
+  }
+  function addResult(result) {
+    var list = state.report.results.filter(function (r) { return r.target !== result.target; });
+    list.unshift(result);
+    state.report.results = list;
+    try {
+      var saved = loadSaved().filter(function (r) { return r.target !== result.target; }).concat([result]).slice(-30);
+      localStorage.setItem(STORE_KEY, JSON.stringify(saved));
+    } catch (e) { /* storage full or disabled */ }
+  }
+
+  // Proof of work: find a nonce so SHA-256(challenge:nonce) starts with `bits` zero bits.
+  function solve(challenge, bits) {
+    var enc = new TextEncoder(), nonce = 0;
+    function zeros(buf) {
+      var view = new Uint8Array(buf), n = 0;
+      for (var i = 0; i < view.length; i++) {
+        if (view[i] === 0) { n += 8; continue; }
+        return n + Math.clz32(view[i]) - 24;
+      }
+      return n;
+    }
+    function step() {
+      var batch = [];
+      for (var i = 0; i < 512; i++) batch.push(crypto.subtle.digest("SHA-256", enc.encode(challenge + ":" + (nonce + i))));
+      return Promise.all(batch).then(function (digests) {
+        for (var j = 0; j < digests.length; j++) if (zeros(digests[j]) >= bits) return String(nonce + j);
+        nonce += 512;
+        return step();
+      });
+    }
+    return step();
+  }
+
+  function setupInstant(info) {
+    instant.on = true;
+    instant.protocols = info.protocols || ["tls"];
+    if (info.turnstile_sitekey && /^[\w-]{10,80}$/.test(info.turnstile_sitekey)) {
+      instant.sitekey = info.turnstile_sitekey;
+      window.pqTurnstileReady = function () {
+        direct.widget = window.turnstile.render("#scan-check", { sitekey: instant.sitekey, theme: "dark" });
+      };
+      var script = document.createElement("script");
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=pqTurnstileReady";
+      script.async = true;
+      document.head.appendChild(script);
+    }
+  }
+
+  function instantScan(target) {
+    var token = "";
+    if (instant.sitekey) {
+      token = direct.widget != null && window.turnstile ? window.turnstile.getResponse(direct.widget) : "";
+      if (!token) { setHelp("Complete the verification below, then press Scan.", true); return; }
+    }
+    direct.busy = true; $("scan-button").disabled = true;
+    setHelp("Preparing scan of " + target + "...");
+    var done = function () { direct.busy = false; $("scan-button").disabled = false; };
+    fetch("api/scan", { cache: "no-store" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (info) { return solve(info.challenge, info.difficulty).then(function (nonce) { return { challenge: info.challenge, nonce: nonce }; }); })
+      .then(function (work) {
+        setHelp("Scanning " + target + "... this usually takes 5 to 30 seconds.");
+        return fetch("api/scan", { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ target: target, challenge: work.challenge, nonce: work.nonce, token: token }) });
+      })
+      .then(function (resp) { return resp.json().catch(function () { return {}; }).then(function (data) { return { ok: resp.ok, data: data }; }); })
+      .then(function (out) {
+        if (instant.sitekey && window.turnstile) window.turnstile.reset(direct.widget);
+        done();
+        if (!out.ok || !out.data.result) { setHelp(out.data.error || "The scan could not be completed.", true); return; }
+        var r = out.data.result;
+        addResult(r);
+        setHelp(r.status === "ok" ? "Scan of " + r.target + " finished" + (out.data.cached ? " (result from the last 30 minutes)." : ".")
+          : "Could not scan " + r.target + ": " + (r.error || "unknown error"), r.status !== "ok");
+        showTarget(r.target);
+      })
+      .catch(function () { done(); setHelp("Could not reach the scan service. Try again.", true); });
+  }
+
   function onScan(ev) {
     ev.preventDefault();
     if (direct.busy) return;
@@ -441,6 +534,7 @@
       setHelp("Enter a public host such as example.com, example.com:8443, ssh://host, ike://vpn-host or smtp://mail-host:587.", true);
       return;
     }
+    if (instant.on) { instantScan(target); return; }
     if (direct.api) { directScan(target); return; }
     var existing = state.report && state.report.results.some(function (r) { return r.target === target; });
     var project = state.report && /^https:\/\//.test(state.report.project_url || "") ? state.report.project_url : null;
@@ -464,11 +558,32 @@
   $("filter").addEventListener("input", function (e) { state.text = e.target.value; render(); });
   window.addEventListener("hashchange", openHash);
 
-  fetch("data/results.json", { cache: "no-store" })
-    .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
-    .then(function (report) { state.report = report; setupDirectScan(report); renderSummary(); render(); openHash(); })
-    .catch(function () {
-      state.report = { results: [], project_url: "" };
-      render();
-    });
+  function loadReport() {
+    return fetch("data/results.json", { cache: "no-store" })
+      .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
+      .catch(function () { return { results: [], project_url: "" }; });
+  }
+  // Does this site have its own scan API? (Yes on Vercel or serve.py; no on GitLab Pages.)
+  function probeInstant() {
+    return fetch("api/scan", { cache: "no-store" })
+      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .then(function (info) { return info && info.instant ? info : null; })
+      .catch(function () { return null; });
+  }
+
+  Promise.all([loadReport(), probeInstant()]).then(function (both) {
+    var report = both[0], info = both[1];
+    if (!Array.isArray(report.results)) report.results = [];
+    state.report = report;
+    if (info) {
+      setupInstant(info);
+      var have = {};
+      report.results.forEach(function (r) { have[r.target] = true; });
+      loadSaved().reverse().forEach(function (r) { if (!have[r.target]) report.results.push(r); });
+      state.instant = true;
+    } else {
+      setupDirectScan(report);
+    }
+    renderSummary(); render(); openHash();
+  });
 })();
