@@ -1,6 +1,7 @@
 """Unit and loopback integration tests. Run: python -m unittest -v"""
 
 import datetime
+import json
 import os
 import socket
 import ssl
@@ -14,7 +15,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from scanner import assess, registry, tlsprobe
-from scanner.scan import Scanner, fingerprint_stack, parse_target
+from scanner.__main__ import main
+from scanner.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target
 
 HAVE_MLKEM = ssl.OPENSSL_VERSION_INFO >= (3, 5)
 
@@ -141,6 +143,41 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(fingerprint_stack({"server": "nginx/1.27"}), ["nginx"])
 
 
+class AbuseGuardTests(unittest.TestCase):
+    def test_public_address(self):
+        for addr in ("127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.9", "169.254.169.254", "100.64.0.1",
+                     "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "0.0.0.0", "224.0.0.1", "nonsense"):
+            self.assertFalse(is_public_address(addr), addr)
+        for addr in ("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"):
+            self.assertTrue(is_public_address(addr), addr)
+
+    def test_private_targets_refused(self):
+        for host in ("localhost", "127.0.0.1", "169.254.169.254"):
+            r = Scanner(host, 443, timeout=1).run()
+            self.assertTrue(r.get("refused"), host)
+            self.assertNotIn("protocols", r)
+
+    def test_denylist(self):
+        self.assertTrue(denied("a.example.com", ["example.com"]))
+        self.assertTrue(denied("example.com", ["example.com"]))
+        self.assertFalse(denied("notexample.com", ["example.com"]))
+
+    def test_cli_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "r.json")
+            deny = os.path.join(tmp, "deny.txt")
+            with open(deny, "w") as handle:
+                handle.write("blocked.example  # asked to be excluded\n")
+            # too many ad hoc targets, odd port, deny-listed host, private host: nothing is written
+            self.assertEqual(main(["a.example b.example c.example", "--max-adhoc", "2", "-o", out]), 2)
+            self.assertEqual(main(["a.example:22", "-o", out]), 2)
+            self.assertEqual(main(["www.blocked.example", "--denylist", deny, "-o", out]), 2)
+            self.assertFalse(os.path.exists(out))
+            self.assertEqual(main(["localhost", "-o", out]), 0)
+            with open(out) as handle:
+                self.assertEqual(json.load(handle)["results"], [])
+
+
 def fake_result(groups=(), default=None, protocols=("TLS 1.2", "TLS 1.3"), suites12=(0xC030,), pq_cert=False,
                 trusted=True):
     return {
@@ -204,7 +241,7 @@ class LoopbackTests(unittest.TestCase):
     def scan(self, configure=None):
         server = LoopbackServer(self.pem, configure)
         try:
-            return Scanner("localhost", server.port, timeout=5).run()
+            return Scanner("localhost", server.port, timeout=5, allow_private=True).run()
         finally:
             server.close()
 
@@ -274,7 +311,7 @@ class LoopbackTests(unittest.TestCase):
     def test_not_tls(self):
         plain = socket.create_server(("127.0.0.1", 0))
         try:
-            r = Scanner("127.0.0.1", plain.getsockname()[1], timeout=1).run()
+            r = Scanner("127.0.0.1", plain.getsockname()[1], timeout=1, allow_private=True).run()
         finally:
             plain.close()
         self.assertEqual(r["status"], "error")
@@ -283,7 +320,7 @@ class LoopbackTests(unittest.TestCase):
         s = socket.create_server(("127.0.0.1", 0))
         port = s.getsockname()[1]
         s.close()
-        r = Scanner("127.0.0.1", port, timeout=1).run()
+        r = Scanner("127.0.0.1", port, timeout=1, allow_private=True).run()
         self.assertEqual(r["status"], "error")
         self.assertIn("TCP connection", r["error"])
 

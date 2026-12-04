@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from . import __version__
-from .scan import parse_target, scan, target_key
+from . import scan as scan_module
+from .scan import ALLOWED_PORTS, denied, parse_target, scan, target_key
 
 
 def _split(text):
@@ -42,7 +43,15 @@ def _load_previous(source):
         return []
 
 
-def _normalise(raw_targets):
+def _age_minutes(result):
+    try:
+        then = datetime.fromisoformat(result["scanned_at"])
+        return (datetime.now(timezone.utc) - then).total_seconds() / 60
+    except (TypeError, KeyError, ValueError):
+        return float("inf")
+
+
+def _normalise(raw_targets, policy=None):
     seen, out = set(), []
     for raw in raw_targets:
         try:
@@ -50,6 +59,13 @@ def _normalise(raw_targets):
         except ValueError as exc:
             print("skipping %s" % exc, file=sys.stderr)
             continue
+        if policy:
+            if denied(host, policy["denylist"]):
+                print("refused %s: on the deny list" % host, file=sys.stderr)
+                continue
+            if not policy["any_port"] and port not in ALLOWED_PORTS:
+                print("refused %s:%d: not a recognised TLS port (see --any-port)" % (host, port), file=sys.stderr)
+                continue
         key = target_key(host, port)
         if key not in seen:
             seen.add(key)
@@ -81,31 +97,64 @@ def main(argv=None):
     parser.add_argument("-j", "--jobs", type=int, default=4, help="hosts scanned in parallel")
     parser.add_argument("-t", "--timeout", type=float, default=8.0, help="per-connection timeout in seconds")
     parser.add_argument("--max-targets", type=int, default=150)
+    parser.add_argument("--max-adhoc", type=int, default=0,
+                        help="at most this many command-line targets per run (0 = unlimited)")
+    parser.add_argument("--cooldown", type=int, default=0,
+                        help="do not rescan a command-line target scanned less than this many minutes ago")
+    parser.add_argument("--denylist", help="file of hosts never to scan (subdomains included)")
+    parser.add_argument("--any-port", action="store_true", help="allow ports outside the usual TLS set")
+    parser.add_argument("--allow-private", action="store_true",
+                        help="allow loopback/private/internal addresses (off by default)")
+    parser.add_argument("--contact", default=os.environ.get("CI_PROJECT_URL", ""),
+                        help="URL added to the User-Agent so site operators can reach you")
     parser.add_argument("--json", action="store_true", help="print the full JSON report to stdout")
     args = parser.parse_args(argv)
 
-    requested = []
+    denylist = []
+    if args.denylist and os.path.exists(args.denylist):
+        denylist = [parse_target(t)[0] for t in _read_targets_file(args.denylist)]
+    policy = {"denylist": denylist, "any_port": args.any_port}
+    if re.match(r"^https://[\w./~-]+$", args.contact or ""):
+        scan_module.USER_AGENT = "pq-scan/%s (TLS configuration check; +%s)" % (__version__, args.contact)
+
+    adhoc = []
     for item in args.targets:
-        requested += _split(item)
-    explicit = set(_normalise(requested))
+        adhoc += _split(item)
+    adhoc = _normalise(adhoc, policy)
+    if args.max_adhoc and len(adhoc) > args.max_adhoc:
+        print("refused: %d targets requested, limit is %d per run" % (len(adhoc), args.max_adhoc), file=sys.stderr)
+        return 2
+    requested = list(adhoc)
     if args.targets_file:
         requested += _read_targets_file(args.targets_file)
-    requested = _normalise(requested)
+    requested = _normalise(requested, policy)
     forget = set(_normalise(_split(args.forget)))
 
     previous = {r["target"]: r for r in _load_previous(args.previous)}
+    previous = {t: r for t, r in previous.items() if t in _normalise([t], policy)}
+    explicit = set()
+    for target in adhoc:
+        if args.cooldown and _age_minutes(previous.get(target)) < args.cooldown:
+            print("skipping %s: scanned less than %d minutes ago" % (target, args.cooldown), file=sys.stderr)
+        else:
+            explicit.add(target)
     targets = [t for t in requested + [t for t in previous if t not in requested] if t not in forget]
     if len(targets) > args.max_targets:
         print("too many targets (%d); keeping the first %d" % (len(targets), args.max_targets), file=sys.stderr)
         targets = targets[:args.max_targets]
     if not targets:
-        parser.error("no targets given")
+        print("no targets to scan", file=sys.stderr)
+        return 2
 
     to_scan = [t for t in targets
                if not (args.only_new and t not in explicit and previous.get(t, {}).get("status") == "ok")]
     results = {t: previous[t] for t in targets if t not in to_scan}
     with ThreadPoolExecutor(max(1, args.jobs)) as pool:
-        for result in pool.map(lambda t: scan(t, timeout=args.timeout), to_scan):
+        for result in pool.map(lambda t: scan(t, timeout=args.timeout, allow_private=args.allow_private), to_scan):
+            if result.get("refused"):
+                print("%s: %s" % (result["target"], result["error"]), file=sys.stderr)
+                results.pop(result["target"], None)
+                continue
             results[result["target"]] = result
             if not args.json:
                 print(_line(result), flush=True)

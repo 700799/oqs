@@ -34,13 +34,18 @@ pages:
     - pip install -q -r requirements.txt
     # With TARGETS set, scan just those and reuse the published results for the
     # rest; otherwise rescan the whole list. Variables are passed quoted and are
-    # validated as host names by the scanner before any use.
+    # validated as host names by the scanner before any use. Abuse limits: at
+    # most 10 ad hoc hosts per run, no rescan of the same host within 30
+    # minutes, public addresses and standard TLS ports only, denylist.txt honoured.
     - if [ -n "$TARGETS" ]; then MODE="--only-new"; else MODE=""; fi
     - >
       python -m scanner "$TARGETS"
       --targets-file targets.txt
       --previous "${CI_PAGES_URL}/data/results.json"
       --forget "$FORGET"
+      --denylist denylist.txt
+      --max-adhoc 10
+      --cooldown 30
       --output public/data/results.json
       $MODE
   artifacts:
