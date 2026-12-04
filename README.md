@@ -69,6 +69,35 @@ A classical certificate does not cost a grade below A+: public CAs do not issue
 ML-DSA certificates yet, and forged authentication cannot be applied
 retroactively to recorded traffic the way broken key exchange can.
 
+## Abuse controls
+
+Built into the scanner (all on in CI):
+
+* **Who can scan:** only people who can run pipelines in this project. The page
+  itself has no scan endpoint; visitors just read stored results.
+* **Public addresses only:** a target is refused unless it resolves to a globally
+  routable IP, so the runner cannot be pointed at loopback, private ranges,
+  link-local or cloud metadata addresses. The check is made on the address
+  actually connected to.
+* **TLS ports only:** 443, 8443, 993, 465 and similar. Other ports need
+  `--any-port`, so it is not a port prober.
+* **Volume:** at most 10 ad hoc hosts per run (`--max-adhoc`), no rescan of the
+  same host within 30 minutes (`--cooldown`), 150 hosts in total.
+* **Opt-out:** hosts in `denylist.txt` (and their subdomains) are never scanned
+  and their stored results are dropped.
+* **Identifiable:** the single HTTP request carries a `pq-scan` User-Agent with
+  this project's URL.
+* **Input handling:** targets are validated as host names before use, and the
+  page renders server-supplied strings as text only.
+
+GitLab settings worth applying:
+
+* Protect the default branch and set *Allowed to merge/push* to maintainers, so
+  only they can run pipelines on it (and edit the limits above).
+* Do not create pipeline trigger tokens or embed any token in the page.
+* If the project is public, keep *Settings > General > Visibility > CI/CD* on
+  "Only project members" so job logs are not public.
+
 ### Limits
 
 * TLS over TCP only. HTTP/3 is reported when advertised but QUIC is not probed.
@@ -97,5 +126,6 @@ scanner/certinfo.py   certificate parsing
 scanner/registry.py   groups, cipher suites, OIDs
 public/               the static site
 targets.txt           hosts scanned on every run
+denylist.txt          hosts never scanned
 .gitlab-ci.yml        test + pages jobs
 ```

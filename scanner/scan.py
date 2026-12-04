@@ -1,5 +1,6 @@
 """Scan orchestration: run every probe against one target and collect facts."""
 
+import ipaddress
 import re
 import socket
 import ssl
@@ -16,6 +17,9 @@ CLASSICAL_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] == "classical
 TLS13_SUITES = list(registry.TLS13_CIPHERS)
 LEGACY_SUITES = list(registry.LEGACY_CIPHERS)
 LEGACY_VERSIONS = [0x0300, 0x0301, 0x0302, 0x0303]
+
+# Sent with the one HTTP request so a site operator can see what this is.
+USER_AGENT = "pq-scan/1.0 (TLS configuration check)"
 
 _TARGET_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$", re.I)
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$", re.I)
@@ -37,6 +41,32 @@ def parse_target(text):
     if ":" not in host and not _HOST_RE.match(host):
         raise ValueError("not a host name: %r" % text)
     return host, port
+
+
+# Ports where TLS services normally live. Anything else needs --any-port, so the
+# scanner cannot be used as a general port prober.
+ALLOWED_PORTS = frozenset([
+    443, 465, 563, 636, 853, 989, 990, 992, 993, 995, 1443, 2083, 2087, 2096, 3269, 4433, 4443,
+    5061, 5223, 5671, 6443, 6697, 8443, 8883, 9443, 10443,
+])
+
+
+def is_public_address(addr):
+    """True only for globally routable addresses (no loopback, RFC 1918,
+    link-local, CGNAT, cloud metadata, multicast or reserved ranges)."""
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def denied(host, denylist):
+    """Deny-list entries match the host itself and every subdomain."""
+    return any(host == entry or host.endswith("." + entry) for entry in denylist)
 
 
 def target_key(host, port):
@@ -70,8 +100,9 @@ def _why(res):
 
 
 class Scanner:
-    def __init__(self, host, port=443, timeout=8.0, workers=4):
+    def __init__(self, host, port=443, timeout=8.0, workers=4, allow_private=False):
         self.host, self.port, self.timeout, self.workers = host, port, timeout, workers
+        self.allow_private = allow_private
         self.address = None
 
     # -- low level ---------------------------------------------------------
@@ -240,8 +271,8 @@ class Scanner:
         ctx.verify_mode = ssl.CERT_NONE
         try:
             with self._wrap(ctx, ["http/1.1"]) as tls:
-                tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: pq-scan/1.0\r\n"
-                             "Accept: */*\r\nConnection: close\r\n\r\n" % self.host).encode())
+                tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                             "Accept: */*\r\nConnection: close\r\n\r\n" % (self.host, USER_AGENT)).encode())
                 data = b""
                 while b"\r\n\r\n" not in data and len(data) < 65536:
                     chunk = tls.recv(4096)
@@ -284,6 +315,14 @@ class Scanner:
         except OSError as exc:
             result["error"] = "DNS lookup failed: %s" % (exc.strerror or exc)
             return result
+        if not self.allow_private:
+            # Checked on the resolved addresses, and we connect to exactly these,
+            # so a public name pointing at an internal IP is refused too.
+            addrs = [a for a in addrs if is_public_address(a)]
+            if not addrs:
+                result["error"] = "refused: %s does not resolve to a public address" % self.host
+                result["refused"] = True
+                return result
         result["addresses"] = addrs
         self.address, err = _pick_address(addrs, self.port, self.timeout)
         if not self.address:
@@ -359,10 +398,10 @@ def fingerprint_stack(headers):
     return found
 
 
-def scan(target, timeout=8.0):
+def scan(target, timeout=8.0, allow_private=False):
     host, port = parse_target(target)
     try:
-        return Scanner(host, port, timeout=timeout).run()
+        return Scanner(host, port, timeout=timeout, allow_private=allow_private).run()
     except Exception as exc:  # never let one host abort a batch
         return {"target": target_key(host, port), "host": host, "port": port, "status": "error",
                 "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

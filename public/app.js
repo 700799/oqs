@@ -265,7 +265,7 @@
     var target = parseTarget($("scan-input").value);
     if (!target) {
       help.className = "help err";
-      help.textContent = "Enter a public host name such as example.com or example.com:8443.";
+      help.textContent = "Enter a public host name such as example.com or example.com:8443 (standard TLS ports only).";
       return;
     }
     var existing = state.report && state.report.results.some(function (r) { return r.target === target; });

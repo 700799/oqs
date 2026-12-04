@@ -15,3 +15,11 @@ mozilla.org
 letsencrypt.org
 nist.gov
 pq.cloudflareresearch.com
+
+# Cloud provider endpoints (any HTTPS API endpoint can be listed)
+s3.amazonaws.com
+kms.us-east-1.amazonaws.com
+storage.googleapis.com
+cloudkms.googleapis.com
+management.azure.com
+login.microsoftonline.com
