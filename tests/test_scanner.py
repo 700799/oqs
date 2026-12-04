@@ -1,6 +1,7 @@
 """Unit and loopback integration tests. Run: python -m unittest -v"""
 
 import datetime
+import hashlib
 import json
 import os
 import socket
@@ -8,6 +9,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import time
 import unittest
 
 from cryptography import x509
@@ -426,6 +428,70 @@ class IKETests(unittest.TestCase):
     def test_cli_requires_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(main(["ssh://a.example", "ike://b.example", "-o", os.path.join(tmp, "r.json")]), 2)
+
+
+class WebApiTests(unittest.TestCase):
+    HEADERS = {"origin": "https://scan.example", "host": "scan.example"}
+
+    def setUp(self):
+        from scanner import webapi
+        self.api = webapi
+        webapi._hits.clear(); webapi._cache.clear(); webapi._used.clear()
+        self.scanned = []
+
+    def fake_scan(self, target, timeout=0, allow_private=False):
+        self.scanned.append(target)
+        return {"target": target, "status": "ok"}
+
+    def solve(self):
+        info = self.api.handle("GET", {}, b"", "198.51.100.1")[1]
+        nonce = 0
+        while self.api.leading_zero_bits(hashlib.sha256(
+                ("%s:%d" % (info["challenge"], nonce)).encode()).digest()) < info["difficulty"]:
+            nonce += 1
+        return info["challenge"], str(nonce)
+
+    def post(self, target, work=None, headers=None, ip="198.51.100.1", **extra):
+        challenge, nonce = work or self.solve()
+        body = json.dumps(dict(target=target, challenge=challenge, nonce=nonce, **extra)).encode()
+        return self.api.handle("POST", self.HEADERS if headers is None else headers, body, ip, scanner=self.fake_scan)
+
+    def test_scan_and_cache(self):
+        status, out = self.post("https://Example.com/")
+        self.assertEqual((status, out["result"]["target"], out["cached"]), (200, "example.com", False))
+        status, out = self.post("example.com", work=("x", "y"))      # cached: no new work needed
+        self.assertEqual((status, out["cached"]), (200, True))
+        self.assertEqual(self.scanned, ["example.com"])
+
+    def test_bots_are_refused(self):
+        self.assertEqual(self.post("example.com", headers={"host": "scan.example"})[0], 403)             # no Origin
+        self.assertEqual(self.post("example.com", headers={"origin": "https://evil.example", "host": "scan.example"})[0], 403)
+        self.assertEqual(self.post("example.com", work=("123.abc.def", "1"))[0], 403)                    # forged puzzle
+        challenge, _ = self.solve()
+        self.assertEqual(self.post("example.com", work=(challenge, "not-a-solution"))[0], 403)
+        work = self.solve()
+        self.assertEqual(self.post("a.example.com", work=work)[0], 200)
+        self.assertEqual(self.post("b.example.com", work=work)[0], 403)                                  # replayed puzzle
+        old = self.api.new_challenge(now=time.time() - 1000)
+        self.assertIn("expired", self.api.check_work(old, "0", 0))
+        self.assertEqual(self.scanned, ["a.example.com"])
+
+    def test_policy(self):
+        for bad, status in (("ssh://host.example.com", 400), ("example.com:22", 400), ("not a host", 400),
+                            ("gopher://x.example", 400)):
+            self.assertEqual(self.post(bad)[0], status, bad)
+        self.assertEqual(self.api.handle("POST", self.HEADERS, b"{broken", "x")[0], 400)
+        self.assertEqual(self.api.handle("DELETE", self.HEADERS, b"", "x")[0], 405)
+        self.assertEqual(self.scanned, [])
+        # private targets: the real scanner refuses, and the API reports it
+        work = self.solve()
+        body = json.dumps({"target": "localhost", "challenge": work[0], "nonce": work[1]}).encode()
+        self.assertEqual(self.api.handle("POST", self.HEADERS, body, "198.51.100.7")[0], 400)
+
+    def test_rate_limit(self):
+        codes = [self.post("h%d.example.com" % i, ip="203.0.113.5")[0] for i in range(7)]
+        self.assertEqual(codes, [200] * 5 + [429] * 2)
+        self.assertEqual(self.post("other.example.com", ip="203.0.113.6")[0], 200)                       # other visitors unaffected
 
 
 class GradingTests(unittest.TestCase):
