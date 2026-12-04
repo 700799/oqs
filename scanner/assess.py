@@ -236,3 +236,177 @@ def assess(result):
         "default_group": default_group,
         "findings": findings,
     }
+
+
+def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary):
+    if grade == "A+":
+        verdict, summary = "Quantum-safe", "Post-quantum key exchange and post-quantum authentication."
+    elif kex == "pq":
+        verdict, summary = "Quantum-safe key exchange", pq_summary
+        if grade == "B":
+            summary += " Configuration issues hold the grade back."
+    elif grade == "F":
+        verdict = "Insecure today"
+        summary = "Broken against classical attackers; quantum readiness is moot until this is fixed."
+    else:
+        verdict, summary = "Not quantum-safe", classical_summary
+    order = {BAD: 0, WARN: 1, GOOD: 2, INFO: 3}
+    findings.sort(key=lambda f: order[f["severity"]])
+    return {"grade": grade, "verdict": verdict, "summary": summary, "key_exchange": kex,
+            "authentication": auth, "default_group": default_group, "findings": findings}
+
+
+def assess_ssh(result):
+    """Grade an SSH server from its KEXINIT. Same scale as TLS."""
+    ssh = result["ssh"]
+    findings = []
+    version = ssh.get("protocol_version", "")
+    if "kex" not in ssh:
+        findings.append(_finding(BAD, "Protocols", "SSH protocol 1 only",
+                                 "SSH-1 has been broken for two decades. Banner: %s" % ssh.get("banner")))
+        return _finish("F", "classical", "unknown", None, findings, "", "")
+    if version == "1.99":
+        findings.append(_finding(WARN, "Protocols", "Server still accepts SSH protocol 1",
+                                 "The banner announces 1.99, meaning SSH-1 clients are accepted."))
+
+    kex = ssh["kex"]
+    pq = [k for k in kex if k["kind"] in ("pq-hybrid", "pq")]
+    default = ssh.get("modern_client_kex")
+    if pq:
+        kex_state = "pq"
+        findings.append(_finding(GOOD, "Key exchange", "Post-quantum key exchange supported",
+                                 "Hybrid methods offered: %s. In SSH the client's preference decides, and "
+                                 "OpenSSH has preferred post-quantum hybrids since 9.0, so current clients "
+                                 "negotiate %s." % (", ".join(k["name"] for k in pq), default)))
+        if not any("mlkem" in k["name"] for k in pq):
+            findings.append(_finding(INFO, "Key exchange", "No ML-KEM method yet",
+                                     "Only pre-standard hybrids are offered. They are considered sound, but "
+                                     "mlkem768x25519-sha256 (OpenSSH 9.9+) is the NIST-standardised choice."))
+    else:
+        kex_state = "classical"
+        findings.append(_finding(BAD, "Key exchange", "No post-quantum key exchange",
+                                 "Only classical methods are offered (%s). Sessions recorded today, including "
+                                 "anything typed or transferred, can be decrypted once a large quantum computer "
+                                 "exists. OpenSSH 9.0 or later enables a hybrid by default."
+                                 % ", ".join(k["name"] for k in kex[:6])))
+
+    weak_kex = [k["name"] for k in kex if k["weak"]]
+    weak_keys = [k["name"] for k in ssh["host_keys"] if k["weak"]]
+    weak_ciphers = [c["name"] for c in ssh["ciphers"] if c["weak"]]
+    weak_macs = [m["name"] for m in ssh["macs"] if m["weak"]]
+    broken = [c["name"] for c in ssh["ciphers"] if c["weak"] in ("no encryption", "RC4")]
+    broken += [m["name"] for m in ssh["macs"] if m["weak"] == "no integrity"]
+    for label, names in (("key exchange methods", weak_kex), ("host key algorithms", weak_keys),
+                         ("ciphers", weak_ciphers), ("MACs", weak_macs)):
+        if names:
+            findings.append(_finding(WARN, "Ciphers", "Weak %s accepted" % label, ", ".join(names)))
+    if not ssh.get("strict_kex") and any("chacha20" in c["name"] or c["name"].endswith("-cbc") for c in ssh["ciphers"]):
+        findings.append(_finding(INFO, "Protocols", "No strict key exchange",
+                                 "The server does not announce kex-strict (the Terrapin, CVE-2023-48795, "
+                                 "countermeasure) while offering affected ciphers."))
+
+    strong = [c for c in ssh["ciphers"] if c["key_bits"] >= 256]
+    if strong and len(strong) < len(ssh["ciphers"]):
+        findings.append(_finding(INFO, "Ciphers", "128-bit symmetric ciphers also accepted",
+                                 "Grover's algorithm halves effective key length; 256-bit ciphers are available."))
+    elif not strong:
+        findings.append(_finding(WARN, "Ciphers", "No 256-bit symmetric cipher available", ""))
+
+    pq_keys = [k for k in ssh["host_keys"] if k["kind"] == "pq"]
+    auth = "pq" if pq_keys and len(pq_keys) == len(ssh["host_keys"]) else "partial" if pq_keys else "classical"
+    if auth == "classical":
+        findings.append(_finding(INFO, "Authentication", "Classical host keys",
+                                 "%s. No post-quantum host key type is standardised for SSH yet; forging a "
+                                 "host key needs a live attack with a quantum computer and cannot be applied "
+                                 "to recorded sessions." % ", ".join(k["name"] for k in ssh["host_keys"])))
+    else:
+        findings.append(_finding(GOOD, "Authentication", "Post-quantum host key offered",
+                                 ", ".join(k["name"] for k in pq_keys)))
+
+    weak_any = weak_kex or weak_keys or weak_ciphers or weak_macs or version == "1.99"
+    if broken:
+        grade = "F"
+        findings.append(_finding(BAD, "Ciphers", "Broken algorithms accepted", ", ".join(broken)))
+    elif kex_state == "pq":
+        grade = "B" if weak_any else ("A+" if auth == "pq" else "A")
+    else:
+        grade = "D" if weak_any else "C"
+    return _finish(grade, kex_state, auth, default, findings,
+                   "Current OpenSSH clients negotiate a post-quantum hybrid; host keys are still classical.",
+                   "Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.")
+
+
+def assess_ike(result):
+    """Grade an IKEv2 gateway from its IKE_SA_INIT behaviour."""
+    ike = result["ike"]
+    findings = []
+    if ike["ike_version"] != "IKEv2":
+        findings.append(_finding(BAD, "Protocols", "Gateway answers with %s only" % ike["ike_version"],
+                                 "IKEv1 is deprecated (RFC 9395) and has no post-quantum key exchange. "
+                                 "Migrate to IKEv2 first."))
+        return _finish("D", "classical", "unknown", None, findings, "", "IKEv1 has no post-quantum key exchange.")
+
+    negotiated = ike.get("negotiated") or {}
+    mlkem = [m["name"] for m in ike["mlkem"] if m["supported"]]
+    groups = [g for g in ike["groups"] if g["supported"]]
+    default = negotiated.get("group")
+    if negotiated.get("additional_key_exchange"):
+        default = "%s + %s" % (negotiated["group"], negotiated["additional_key_exchange"])
+
+    if mlkem:
+        kex_state = "pq"
+        findings.append(_finding(GOOD, "Key exchange", "Post-quantum key exchange supported",
+                                 "The gateway accepts %s as an additional key exchange (RFC 9370) on top of "
+                                 "a classical group, a hybrid construction." % ", ".join(mlkem)))
+        if negotiated.get("additional_key_exchange"):
+            findings.append(_finding(GOOD, "Key exchange", "ML-KEM selected when offered",
+                                     "Offered proposals with and without ML-KEM, the gateway chose %s." % default))
+        else:
+            findings.append(_finding(WARN, "Key exchange", "Gateway prefers a classical-only proposal",
+                                     "ML-KEM is accepted when it is the only option, but with a free choice "
+                                     "the gateway selected %s without it." % (default or "a classical group")))
+    else:
+        kex_state = "classical"
+        findings.append(_finding(BAD, "Key exchange", "No post-quantum key exchange",
+                                 "No ML-KEM additional key exchange was accepted; tunnels are keyed with "
+                                 "classical %s only. VPN traffic recorded today can be decrypted once a large "
+                                 "quantum computer exists." % (", ".join(g["name"] for g in groups) or "Diffie-Hellman")))
+    if ike["ppk"]:
+        findings.append(_finding(GOOD if not mlkem else INFO, "Key exchange", "Post-quantum preshared keys (PPK) supported",
+                                 "The gateway announces RFC 8784 support. A PPK mixed into the key derivation "
+                                 "protects tunnels against quantum attack even with classical Diffie-Hellman, "
+                                 "but only for peers that are actually configured with one, which cannot be "
+                                 "seen from outside."))
+    if ike.get("rejection") and not negotiated:
+        findings.append(_finding(INFO, "Protocols", "Broad proposal was rejected (%s)" % ike["rejection"],
+                                 "The gateway answered but did not accept the scanner's general proposal; "
+                                 "results come from narrower probes and may be incomplete."))
+
+    weak_groups = [g["name"] for g in groups if g["weak"]]
+    if weak_groups:
+        findings.append(_finding(WARN, "Ciphers", "Weak Diffie-Hellman groups accepted: %s" % ", ".join(weak_groups),
+                                 "Groups below 2048 bits are within reach of classical attackers (RFC 8247 "
+                                 "says MUST NOT / SHOULD NOT)."))
+    if ike["accepts_3des"]:
+        findings.append(_finding(WARN, "Ciphers", "3DES accepted", "A 64-bit block cipher deprecated for IKEv2."))
+    bits = negotiated.get("encryption_bits")
+    if negotiated.get("encryption"):
+        if bits and bits >= 256:
+            findings.append(_finding(GOOD, "Ciphers", "256-bit encryption negotiated (%s)" % negotiated["encryption"],
+                                     "Keeps ~128 bits of security against Grover's algorithm."))
+        else:
+            findings.append(_finding(INFO, "Ciphers", "Negotiated %s" % negotiated["encryption"],
+                                     "Conservative profiles such as CNSA 2.0 require 256-bit keys."))
+    findings.append(_finding(INFO, "Authentication", "Authentication method not visible",
+                             "IKE peers authenticate inside the encrypted IKE_AUTH exchange, which an outside "
+                             "scan cannot see." + (" The gateway requested a certificate." if ike["cert_auth_requested"] else "")))
+
+    weak_any = bool(weak_groups) or ike["accepts_3des"]
+    if kex_state == "pq":
+        grade = "A" if negotiated.get("additional_key_exchange") and not weak_any else "B"
+    else:
+        grade = "D" if weak_any else "C"
+    return _finish(grade, kex_state, "unknown", default, findings,
+                   "The gateway negotiates ML-KEM alongside classical Diffie-Hellman for peers that offer it.",
+                   "Key exchange is classical only: tunnel traffic recorded today is exposed to future "
+                   "quantum decryption" + (" unless peers use PPKs." if ike["ppk"] else "."))

@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from scanner import assess, registry, tlsprobe
 from scanner.__main__ import main
-from scanner.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target
+from scanner.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target, target_key
 
 HAVE_MLKEM = ssl.OPENSSL_VERSION_INFO >= (3, 5)
 
@@ -41,7 +41,8 @@ def make_cert(directory):
 class LoopbackServer:
     """Minimal threaded TLS server answering every request with a canned HTTP reply."""
 
-    def __init__(self, pem, configure=None):
+    def __init__(self, pem, configure=None, smtp=False):
+        self.smtp = smtp
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(pem)
         if configure:
@@ -62,6 +63,15 @@ class LoopbackServer:
     def _handle(self, conn):
         try:
             conn.settimeout(5)
+            if self.smtp:
+                conn.sendall(b"220 mx.test ESMTP Postfix\r\n")
+                if not conn.recv(1024).upper().startswith(b"EHLO"):
+                    return
+                conn.sendall(b"250-mx.test\r\n250-PIPELINING\r\n" + (b"250-STARTTLS\r\n" if self.smtp != "plain" else b"")
+                             + b"250 8BITMIME\r\n")
+                if not conn.recv(1024).upper().startswith(b"STARTTLS"):
+                    return
+                conn.sendall(b"220 2.0.0 Ready to start TLS\r\n")
             with self.ctx.wrap_socket(conn, server_side=True) as tls:
                 if tls.recv(4096):
                     tls.sendall(b"HTTP/1.1 200 OK\r\nServer: nginx/1.27\r\n"
@@ -79,11 +89,18 @@ class LoopbackServer:
 
 class ParsingTests(unittest.TestCase):
     def test_parse_target(self):
-        self.assertEqual(parse_target("https://Example.COM/path?q=1"), ("example.com", 443))
-        self.assertEqual(parse_target("example.com:8443"), ("example.com", 8443))
-        self.assertEqual(parse_target("  sub.example.org.  "), ("sub.example.org", 443))
-        self.assertEqual(parse_target("[::1]:444"), ("::1", 444))
-        for bad in ("", "exa mple.com", "host:99999", "-bad-.com", "a;rm -rf /", "$(id).com"):
+        self.assertEqual(parse_target("https://Example.COM/path?q=1"), ("tls", "example.com", 443))
+        self.assertEqual(parse_target("example.com:8443"), ("tls", "example.com", 8443))
+        self.assertEqual(parse_target("  sub.example.org.  "), ("tls", "sub.example.org", 443))
+        self.assertEqual(parse_target("[::1]:444"), ("tls", "::1", 444))
+        self.assertEqual(parse_target("ssh://Host.example"), ("ssh", "host.example", 22))
+        self.assertEqual(parse_target("ike://vpn.example"), ("ike", "vpn.example", 500))
+        self.assertEqual(parse_target("smtp://mx.example:587"), ("smtp", "mx.example", 587))
+        self.assertEqual(parse_target("imaps://mail.example"), ("tls", "mail.example", 993))
+        for text in ("example.com", "example.com:8443", "ssh://h.example", "ssh://h.example:2222",
+                     "ike://v.example", "smtp://mx.example:587", "imap://mail.example"):
+            self.assertEqual(target_key(*parse_target(text)), text)
+        for bad in ("", "exa mple.com", "host:99999", "-bad-.com", "a;rm -rf /", "$(id).com", "gopher://x.example"):
             with self.assertRaises(ValueError, msg=bad):
                 parse_target(bad)
 
@@ -199,6 +216,218 @@ def fake_result(groups=(), default=None, protocols=("TLS 1.2", "TLS 1.3"), suite
     }
 
 
+def name_list(names):
+    data = ",".join(names).encode()
+    return struct.pack("!I", len(data)) + data
+
+
+class FakeSSH:
+    def __init__(self, banner, kex=(), host_keys=("ssh-ed25519",), ciphers=("aes256-gcm@openssh.com",),
+                 macs=("hmac-sha2-256",)):
+        payload = b"\x14" + bytes(16)
+        for names in (kex, host_keys, ciphers, ciphers, macs, macs, ["none"], ["none"], [], []):
+            payload += name_list(names)
+        payload += b"\x00" + bytes(4)
+        pad = 8 - (len(payload) + 5) % 8 + 4
+        self.reply = (b"Welcome\r\n" + banner.encode() + b"\r\n"
+                      + struct.pack("!IB", len(payload) + pad + 1, pad) + payload + bytes(pad))
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.sendall(self.reply)
+                conn.settimeout(2)
+                try:
+                    conn.recv(256)
+                except OSError:
+                    pass
+
+    def scan(self):
+        try:
+            return Scanner("127.0.0.1", self.port, timeout=3, allow_private=True, proto="ssh").run()
+        finally:
+            self.sock.close()
+
+
+class SSHTests(unittest.TestCase):
+    def test_modern_server(self):
+        r = FakeSSH("SSH-2.0-OpenSSH_10.0", kex=["mlkem768x25519-sha256", "sntrup761x25519-sha512",
+                    "curve25519-sha256", "ext-info-s", "kex-strict-s-v00@openssh.com"]).scan()
+        self.assertEqual(r["status"], "ok", r.get("error"))
+        self.assertEqual(r["ssh"]["software"], "OpenSSH_10.0")
+        self.assertEqual([k["kind"] for k in r["ssh"]["kex"]], ["pq-hybrid", "pq-hybrid", "classical"])
+        self.assertTrue(r["ssh"]["strict_kex"])
+        a = r["assessment"]
+        self.assertEqual((a["grade"], a["key_exchange"], a["default_group"]), ("A", "pq", "mlkem768x25519-sha256"))
+
+    def test_classical_and_weak(self):
+        r = FakeSSH("SSH-2.0-dropbear_2019", kex=["curve25519-sha256", "ecdh-sha2-nistp256"]).scan()
+        self.assertEqual((r["assessment"]["grade"], r["assessment"]["verdict"]), ("C", "Not quantum-safe"))
+        r = FakeSSH("SSH-2.0-old", kex=["diffie-hellman-group1-sha1"], host_keys=["ssh-rsa", "ssh-dss"],
+                    ciphers=["aes128-cbc", "3des-cbc"], macs=["hmac-md5"]).scan()
+        self.assertEqual(r["assessment"]["grade"], "D")
+        r = FakeSSH("SSH-2.0-x", kex=["sntrup761x25519-sha512"], ciphers=["arcfour", "aes256-ctr"]).scan()
+        self.assertEqual(r["assessment"]["grade"], "F")
+
+    def test_ssh1_and_not_ssh(self):
+        self.assertEqual(FakeSSH("SSH-1.5-ancient").scan()["assessment"]["grade"], "F")
+        plain = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=lambda: plain.accept()[0].sendall(b"220 ftp ready\r\n" * 30), daemon=True).start()
+        r = Scanner("127.0.0.1", plain.getsockname()[1], timeout=2, allow_private=True, proto="ssh").run()
+        plain.close()
+        self.assertEqual(r["status"], "error")
+
+
+class FakeIKE:
+    """Minimal IKEv2 responder with a fixed policy, written independently of the
+    scanner's own parser so the two check each other."""
+
+    def __init__(self, groups=(31, 14), addke=(), encr=(20,), version=0x20, ppk=False):
+        self.groups, self.addke, self.encr, self.version, self.ppk = groups, addke, encr, version, ppk
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @staticmethod
+    def _payloads(data):
+        kind, pos, out = data[16], 28, {}
+        while kind and pos < len(data):
+            nxt, _, length = struct.unpack("!BBH", data[pos:pos + 4])
+            out.setdefault(kind, data[pos + 4:pos + length])
+            kind, pos = nxt, pos + length
+        return out
+
+    @staticmethod
+    def _proposals(sa):
+        pos, out = 0, []
+        while pos < len(sa):
+            _, _, plen, _num, _, spi, count = struct.unpack("!BBHBBBB", sa[pos:pos + 8])
+            tpos, transforms = pos + 8 + spi, []
+            for _ in range(count):
+                _, _, tlen, ttype, _, tid = struct.unpack("!BBHBBH", sa[tpos:tpos + 8])
+                keylen = struct.unpack("!H", sa[tpos + 10:tpos + 12])[0] if tlen == 12 else None
+                transforms.append((ttype, tid, keylen))
+                tpos += tlen
+            out.append(transforms)
+            pos += plen
+        return out
+
+    def _choose(self, proposals):
+        for number, transforms in enumerate(proposals, 1):
+            pick = {}
+            for ttype, allowed in ((1, self.encr), (4, self.groups), (6, self.addke)):
+                offered = [t for t in transforms if t[0] == ttype]
+                match = next((t for t in offered if t[1] in allowed), None)
+                if offered and not match:
+                    break
+                if match:
+                    pick[ttype] = match
+            else:
+                if 1 in pick and 4 in pick:
+                    prf = next(t for t in transforms if t[0] == 2)
+                    integ = next((t for t in transforms if t[0] == 3), None)
+                    return number, [pick[1], prf] + ([integ] if integ else []) + [pick[4]] + ([pick[6]] if 6 in pick else [])
+        return None, None
+
+    def _reply(self, request, chain):
+        body = b""
+        for index, (kind, data) in enumerate(chain):
+            nxt = chain[index + 1][0] if index + 1 < len(chain) else 0
+            body += struct.pack("!BBH", nxt, 0, 4 + len(data)) + data
+        return (request[:8] + os.urandom(8) + struct.pack("!BBBBII", chain[0][0], self.version, 34, 0x20, 0, 28 + len(body))
+                + body)
+
+    def _serve(self):
+        while True:
+            try:
+                data, peer = self.sock.recvfrom(8192)
+            except OSError:
+                return
+            notify = lambda kind, extra=b"": (41, struct.pack("!BBH", 0, 0, kind) + extra)
+            if self.version != 0x20:
+                self.sock.sendto(self._reply(data, [notify(5)]), peer)
+                continue
+            payloads = self._payloads(data)
+            number, chosen = self._choose(self._proposals(payloads[33]))
+            ke_group = struct.unpack("!H", payloads[34][:2])[0]
+            if chosen is None:
+                chain = [notify(14)]
+            elif ke_group != next(t[1] for t in chosen if t[0] == 4):
+                chain = [notify(17, struct.pack("!H", next(t[1] for t in chosen if t[0] == 4)))]
+            else:
+                transforms = b""
+                for index, (ttype, tid, keylen) in enumerate(chosen):
+                    attrs = struct.pack("!HH", 0x800E, keylen) if keylen else b""
+                    transforms += struct.pack("!BBHBBH", 0 if index == len(chosen) - 1 else 3, 0, 8 + len(attrs),
+                                              ttype, 0, tid) + attrs
+                sa = struct.pack("!BBHBBBB", 0, 0, 8 + len(transforms), number, 1, 0, len(chosen)) + transforms
+                chain = [(33, sa), (34, payloads[34]), (40, os.urandom(32)), notify(16430)]
+                chain += [notify(16438)] if 6 in [t[0] for t in chosen] else []
+                chain += [notify(16435)] if self.ppk else []
+                chain += [(43, bytes.fromhex("882fe56d6fd20dbc2251613b2ebe5beb"))]
+            self.sock.sendto(self._reply(data, chain), peer)
+
+    def scan(self):
+        try:
+            return Scanner("127.0.0.1", self.port, timeout=1, allow_private=True, proto="ike").run()
+        finally:
+            self.sock.close()
+
+
+class IKETests(unittest.TestCase):
+    @staticmethod
+    def names(items):
+        return [i["name"] for i in items if i["supported"]]
+
+    def test_mlkem_gateway(self):
+        r = FakeIKE(addke=(36,), ppk=True).scan()
+        self.assertEqual(r["status"], "ok", r.get("error"))
+        ike = r["ike"]
+        self.assertEqual(self.names(ike["groups"]), ["curve25519", "modp2048"])
+        self.assertEqual(self.names(ike["mlkem"]), ["ml-kem-768"])
+        self.assertEqual(ike["negotiated"]["additional_key_exchange"], "ml-kem-768")
+        self.assertEqual(ike["negotiated"]["encryption"], "AES-GCM-16-256")
+        self.assertTrue(ike["ppk"] and ike["intermediate"] and not ike["accepts_3des"])
+        self.assertEqual(ike["vendor_ids"], ["strongSwan"])
+        a = r["assessment"]
+        self.assertEqual((a["grade"], a["key_exchange"], a["default_group"]), ("A", "pq", "curve25519 + ml-kem-768"))
+
+    def test_classical_gateway(self):
+        r = FakeIKE(groups=(19, 14)).scan()
+        self.assertEqual(self.names(r["ike"]["groups"]), ["ecp256", "modp2048"])   # needs the INVALID_KE retry
+        self.assertEqual(r["ike"]["negotiated"]["group"], "ecp256")
+        self.assertEqual(self.names(r["ike"]["mlkem"]), [])
+        self.assertEqual((r["assessment"]["grade"], r["assessment"]["verdict"]), ("C", "Not quantum-safe"))
+
+    def test_weak_gateway(self):
+        r = FakeIKE(groups=(2,), encr=(3, 12)).scan()
+        self.assertEqual(self.names(r["ike"]["groups"]), ["modp1024"])
+        self.assertTrue(r["ike"]["accepts_3des"])
+        self.assertEqual(r["assessment"]["grade"], "D")
+
+    def test_ikev1_and_silence(self):
+        r = FakeIKE(version=0x10).scan()
+        self.assertEqual((r["ike"]["ike_version"], r["assessment"]["grade"]), ("IKEv1", "D"))
+        quiet = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        quiet.bind(("127.0.0.1", 0))
+        r = Scanner("127.0.0.1", quiet.getsockname()[1], timeout=0.3, allow_private=True, proto="ike").run()
+        quiet.close()
+        self.assertEqual(r["status"], "error")
+        self.assertIn("no IKEv2 answer", r["error"])
+
+    def test_cli_requires_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(main(["ssh://a.example", "ike://b.example", "-o", os.path.join(tmp, "r.json")]), 2)
+
+
 class GradingTests(unittest.TestCase):
     def grade(self, **kw):
         return assess.assess(fake_result(**kw))["grade"]
@@ -238,10 +467,11 @@ class LoopbackTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def scan(self, configure=None):
-        server = LoopbackServer(self.pem, configure)
+    def scan(self, configure=None, smtp=False):
+        server = LoopbackServer(self.pem, configure, smtp)
         try:
-            return Scanner("localhost", server.port, timeout=5, allow_private=True).run()
+            return Scanner("localhost", server.port, timeout=5, allow_private=True,
+                           proto="smtp" if smtp else "tls").run()
         finally:
             server.close()
 
@@ -307,6 +537,22 @@ class LoopbackTests(unittest.TestCase):
         r = self.scan(configure)
         self.assertEqual(self.supported(r), ["TLS 1.0", "TLS 1.1", "TLS 1.2"])
         self.assertTrue(any("Deprecated protocols" in f["title"] for f in r["assessment"]["findings"]))
+
+    def test_smtp_starttls(self):
+        r = self.scan(smtp=True)
+        self.assertEqual(r["status"], "ok", r.get("error"))
+        self.assertEqual((r["protocol"], r["service"]), ("starttls", "SMTP STARTTLS"))
+        self.assertTrue(r["target"].startswith("smtp://localhost:"))
+        self.assertEqual(self.supported(r), ["TLS 1.2", "TLS 1.3"])
+        self.assertIn("x25519", {g["name"] for g in r["tls13"]["groups"] if g["supported"]})
+        self.assertEqual(r["certificate"]["chain"][0]["subject_cn"], "localhost")
+        self.assertIn("Postfix", r["banner"])
+        self.assertIsNone(r["http"])
+
+    def test_smtp_without_starttls(self):
+        r = self.scan(smtp="plain")
+        self.assertEqual(r["status"], "error")
+        self.assertIn("does not offer STARTTLS", r["error"])
 
     def test_not_tls(self):
         plain = socket.create_server(("127.0.0.1", 0))

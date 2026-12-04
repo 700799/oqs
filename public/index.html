@@ -13,13 +13,14 @@
   <div class="wrap">
     <p class="eyebrow">Post-quantum TLS scanner</p>
     <h1>Is this site quantum-safe?</h1>
-    <p class="lede">Checks whether a server negotiates ML-KEM key exchange, which TLS versions, groups and
-      cipher suites it accepts, what its certificate is signed with, and what software is serving it.</p>
+    <p class="lede">Checks whether a server negotiates post-quantum key exchange, which protocol versions,
+      groups and ciphers it accepts, what its certificate is signed with, and what software is serving it.
+      Covers HTTPS and other TLS services, mail STARTTLS, SSH, and IKEv2 VPN gateways.</p>
     <form id="scan-form" class="scan" autocomplete="off">
       <label for="scan-input">Scan a site</label>
       <div class="scan-row">
         <input id="scan-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
-               placeholder="example.com or example.com:8443" aria-describedby="scan-help">
+               placeholder="example.com, ssh://host, ike://vpn-host, smtp://mx-host" aria-describedby="scan-help">
         <button type="submit">Scan</button>
       </div>
       <p id="scan-help" class="help"></p>
@@ -77,7 +78,16 @@
       handshake. Cipher suites are enumerated by offering everything and striking each winner. TLS 1.2
       curves, DH sizes and signatures come from the plaintext ServerKeyExchange. One ordinary handshake
       reads the certificate chain, and one <code>HEAD /</code> request reads the server headers.</p>
-    <p class="muted">Limits: TLS over TCP only (HTTP/3 is noted but not probed), one IP address per host,
+    <p><strong>Other protocols.</strong> Prefix the host to choose one:
+      <code>smtp://</code>, <code>imap://</code>, <code>pop3://</code>, <code>ftp://</code> and <code>ldap://</code>
+      upgrade with STARTTLS and then run the same TLS checks. <code>ssh://</code> reads the algorithm list an SSH
+      server announces before key exchange (one connection). <code>ike://</code> sends IKEv2 IKE_SA_INIT
+      requests over UDP to an IPsec gateway and reads which key exchanges it accepts, including ML-KEM as an
+      additional key exchange (RFC 9370) and post-quantum preshared keys (RFC 8784). WireGuard and OpenVPN
+      cannot be checked from outside.</p>
+    <p class="muted">Limits: HTTP/3 is noted but not probed, one IP address per host, VPN and SSH
+      authentication is not visible to an outside scan,
+      
       and results reflect what the scanner saw from the CI runner's network at scan time. Only scan hosts
       you are entitled to test.</p>
   </section>

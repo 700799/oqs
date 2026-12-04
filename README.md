@@ -1,9 +1,16 @@
 # PQ Scan
 
-A GitLab Pages site that reports whether websites are quantum-safe: which TLS
-versions they accept, whether they negotiate post-quantum (ML-KEM) key
-exchange, which groups and cipher suites they support, what their certificate
-is signed with, and what software is serving them.
+A GitLab Pages site that reports whether servers are quantum-safe: which
+protocol versions they accept, whether they negotiate post-quantum (ML-KEM)
+key exchange, which groups and ciphers they support, what their certificate is
+signed with, and what software is serving them.
+
+| Target | Example | What is scanned |
+| --- | --- | --- |
+| HTTPS and any direct-TLS service (SSL VPN portals, cloud APIs, SMTPS, IMAPS, LDAPS) | `example.com`, `vpn.example.com:10443`, `imaps://mail.example.com` | Full TLS scan |
+| Mail and directory STARTTLS | `smtp://mx.example.com`, `smtp://mail.example.com:587`, `imap://`, `pop3://`, `ftp://`, `ldap://` | Plaintext upgrade, then the full TLS scan |
+| SSH | `ssh://host.example.com` | Key exchange methods, host keys, ciphers, MACs |
+| IPsec VPN gateways | `ike://vpn.example.com` | IKEv2 key exchanges, ML-KEM, PPK support |
 
 ## How it works
 
@@ -51,7 +58,36 @@ Notes:
 | Certificate | Full handshake via Python `ssl`; key type, signature algorithm (ML-DSA, SLH-DSA and composite OIDs recognised), validity, trust |
 | Serving stack | `HEAD /`: Server/Via headers, CDN fingerprints, HSTS, ALPN, HTTP/3 advertisement |
 
-Because the group probes never complete a handshake, ML-KEM detection does not
+### SSH
+
+One TCP connection. An SSH server announces every algorithm it accepts in
+plaintext before key exchange, so the scanner reads the banner and KEXINIT and
+disconnects. Post-quantum hybrids recognised: `mlkem768x25519-sha256`,
+`sntrup761x25519-sha512` and the other ML-KEM/NTRU Prime/Kyber names. In SSH
+the client's order decides, so the report shows what a current OpenSSH client
+would negotiate. No login is attempted.
+
+### IKEv2 (IPsec)
+
+About 15 UDP packets, all unauthenticated IKE_SA_INIT requests:
+
+* Proposals with and without ML-KEM as an additional key exchange (RFC 9370)
+  show whether the gateway takes the post-quantum option.
+* Each classical group is tested with a deliberately mismatched key share, so an
+  accepting gateway answers `INVALID_KE_PAYLOAD` without doing any Diffie-Hellman
+  work.
+* `USE_PPK` shows support for post-quantum preshared keys (RFC 8784).
+* Weak options (3DES, groups under 2048 bits) and IKEv1-only gateways are flagged.
+
+Authentication happens in the encrypted IKE_AUTH exchange and cannot be seen.
+Gateways that only answer known peer addresses appear as "no answer".
+WireGuard (silent to strangers, no negotiation) and OpenVPN (handshake usually
+wrapped in `tls-crypt`) cannot be checked from outside.
+
+SSH and IKE use the same grades: A needs a post-quantum key exchange and no
+weak algorithms, C is clean but classical, D is classical with weak algorithms.
+
+Because the TLS group probes never complete a handshake, ML-KEM detection does not
 depend on the OpenSSL version of the machine running the scanner.
 
 ### Grades
@@ -79,8 +115,12 @@ Built into the scanner (all on in CI):
   routable IP, so the runner cannot be pointed at loopback, private ranges,
   link-local or cloud metadata addresses. The check is made on the address
   actually connected to.
-* **TLS ports only:** 443, 8443, 993, 465 and similar. Other ports need
-  `--any-port`, so it is not a port prober.
+* **Standard ports only:** per protocol: TLS on 443, 8443, 993, 465 and similar;
+  SMTP 25/587; SSH 22/2222; IKE 500/4500. Other ports need `--any-port`, so it
+  is not a port prober.
+* **Protocols are switchable:** SSH and IKE scanning is off in the CLI by default
+  and enabled in CI through the `PROTOCOLS` variable (`tls,starttls,ssh,ike`).
+  Remove `ssh` or `ike` there to turn those probes off.
 * **Volume:** at most 10 ad hoc hosts per run (`--max-adhoc`), no rescan of the
   same host within 30 minutes (`--cooldown`), 150 hosts in total.
 * **Opt-out:** hosts in `denylist.txt` (and their subdomains) are never scanned
@@ -100,17 +140,20 @@ GitLab settings worth applying:
 
 ### Limits
 
-* TLS over TCP only. HTTP/3 is reported when advertised but QUIC is not probed.
+* HTTP/3 is reported when advertised but QUIC is not probed.
 * One IP address per host; other load-balancer nodes may differ.
-* No STARTTLS (SMTP, IMAP, ...).
-* Only scan hosts you are entitled to test. A scan is about 60-80 short
-  connections.
+* Many networks, including GitLab.com shared runners at times, block outbound
+  port 25; use port 587 or a self-hosted runner for `smtp://` targets.
+* Only scan hosts you are entitled to test. A TLS scan is about 60-80 short
+  connections, which a mail server may rate-limit; SSH is one connection; IKE is
+  about 15 UDP packets.
 
 ## Running locally
 
 ```sh
 pip install -r requirements.txt
 python -m scanner example.com other.org:8443            # summary on stdout
+python -m scanner --protocols tls,starttls,ssh,ike ssh://host ike://vpn-host smtp://mx-host:587
 python -m scanner -f targets.txt -o public/data/results.json
 python -m http.server -d public 8000                    # then open http://localhost:8000
 python -m unittest -v                                   # tests (loopback servers only)
@@ -121,6 +164,9 @@ python -m unittest -v                                   # tests (loopback server
 ```
 scanner/tlsprobe.py   ClientHello builder and server-flight parser
 scanner/scan.py       probe orchestration per host
+scanner/starttls.py   SMTP/IMAP/POP3/FTP/LDAP upgrade preambles
+scanner/sshprobe.py   SSH banner and KEXINIT reader
+scanner/ikeprobe.py   IKEv2 IKE_SA_INIT prober
 scanner/assess.py     grading and findings
 scanner/certinfo.py   certificate parsing
 scanner/registry.py   groups, cipher suites, OIDs
