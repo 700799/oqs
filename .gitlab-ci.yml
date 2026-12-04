@@ -1,0 +1,49 @@
+# PQ Scan: scan the target list and publish the report with GitLab Pages.
+#
+# Runs on every push to the default branch, on a schedule if you create one
+# (Build > Pipeline schedules), and on demand from Build > Pipelines > New
+# pipeline, where TARGETS can name extra hosts. The site's "Scan a site" form
+# links to that page with TARGETS filled in.
+
+image: python:3.13-slim   # Debian trixie: OpenSSL 3.5, so ML-DSA certificate chains can be read too
+
+stages: [test, deploy]
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_ROOT_USER_ACTION: ignore
+  TARGETS:
+    value: ""
+    description: "Hosts to scan now, space or comma separated (example.com other.org:8443). Leave empty to rescan everything."
+  FORGET:
+    value: ""
+    description: "Hosts to remove from the published report."
+
+test:
+  stage: test
+  script:
+    - pip install -q -r requirements.txt
+    - python -m unittest -v
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+pages:
+  stage: deploy
+  script:
+    - pip install -q -r requirements.txt
+    # With TARGETS set, scan just those and reuse the published results for the
+    # rest; otherwise rescan the whole list. Variables are passed quoted and are
+    # validated as host names by the scanner before any use.
+    - if [ -n "$TARGETS" ]; then MODE="--only-new"; else MODE=""; fi
+    - >
+      python -m scanner "$TARGETS"
+      --targets-file targets.txt
+      --previous "${CI_PAGES_URL}/data/results.json"
+      --forget "$FORGET"
+      --output public/data/results.json
+      $MODE
+  artifacts:
+    paths: [public]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

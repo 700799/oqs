@@ -1,0 +1,369 @@
+"""Scan orchestration: run every probe against one target and collect facts."""
+
+import re
+import socket
+import ssl
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+from . import assess, certinfo, registry
+from .tlsprobe import build_client_hello, probe
+
+ALL_GROUPS = list(registry.GROUPS)
+PQ_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] in registry.PQ_KINDS]
+CLASSICAL_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] == "classical"]
+TLS13_SUITES = list(registry.TLS13_CIPHERS)
+LEGACY_SUITES = list(registry.LEGACY_CIPHERS)
+LEGACY_VERSIONS = [0x0300, 0x0301, 0x0302, 0x0303]
+
+_TARGET_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$", re.I)
+_HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$", re.I)
+
+
+def parse_target(text):
+    """'https://Example.com:8443/path' -> ('example.com', 8443). Raises ValueError."""
+    match = _TARGET_RE.match(text.strip())
+    if not match:
+        raise ValueError("not a host name: %r" % text)
+    host = match.group(1).strip("[]").lower().rstrip(".")
+    port = int(match.group(2) or 443)
+    if not 0 < port < 65536:
+        raise ValueError("bad port in %r" % text)
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise ValueError("not a host name: %r" % text)
+    if ":" not in host and not _HOST_RE.match(host):
+        raise ValueError("not a host name: %r" % text)
+    return host, port
+
+
+def target_key(host, port):
+    return host if port == 443 else "%s:%d" % (host, port)
+
+
+def _resolve(host, port):
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addrs = []
+    for family, _, _, _, sockaddr in sorted(infos, key=lambda i: i[0] != socket.AF_INET):
+        if sockaddr[0] not in addrs:
+            addrs.append(sockaddr[0])
+    return addrs
+
+
+def _pick_address(addrs, port, timeout):
+    last = None
+    for addr in addrs[:4]:
+        try:
+            socket.create_connection((addr, port), timeout=timeout).close()
+            return addr, None
+        except OSError as exc:
+            last = exc
+    return None, last
+
+
+def _why(res):
+    if res.ok:
+        return "server answered with %s" % registry.VERSIONS.get(res.version, hex(res.version or 0))
+    return "alert: %s" % res.alert if res.status == "alert" else (res.error or "no answer")
+
+
+class Scanner:
+    def __init__(self, host, port=443, timeout=8.0, workers=4):
+        self.host, self.port, self.timeout, self.workers = host, port, timeout, workers
+        self.address = None
+
+    # -- low level ---------------------------------------------------------
+    def _probe13(self, groups, suites=None):
+        hello = build_client_hello(self.host, 0x0303, suites or TLS13_SUITES, groups=groups, tls13=True)
+        return probe(self.address, self.port, self.host, hello, self.timeout)
+
+    def _probe_legacy(self, version, suites, groups=None, full=False):
+        hello = build_client_hello(self.host, version, suites, groups=groups or CLASSICAL_GROUPS[:5],
+                                   extensions=version != 0x0300)
+        return probe(self.address, self.port, self.host, hello, self.timeout, full_flight=full)
+
+    # -- probes ------------------------------------------------------------
+    def protocols(self):
+        out, raw = [], {}
+        for version in LEGACY_VERSIONS:
+            res = self._probe_legacy(version, LEGACY_SUITES)
+            ok = res.ok and res.version == version
+            raw[version] = ok
+            out.append({"id": registry.VERSIONS[version], "supported": ok, "detail": "" if ok else _why(res)})
+        res = self._probe13(ALL_GROUPS)
+        ok = res.ok and res.version == 0x0304
+        raw[0x0304] = ok
+        out.append({"id": "TLS 1.3", "supported": ok, "detail": "" if ok else _why(res)})
+        return out, raw
+
+    def tls13(self):
+        with ThreadPoolExecutor(self.workers) as pool:
+            replies = list(pool.map(lambda g: self._probe13([g]), ALL_GROUPS))
+        groups, supported = [], []
+        for code, res in zip(ALL_GROUPS, replies):
+            name, kind, note = registry.GROUPS[code]
+            ok = res.ok and res.version == 0x0304 and res.group == code
+            if ok:
+                supported.append(code)
+            groups.append({"id": "0x%04X" % code, "name": name, "kind": kind, "note": note, "supported": ok})
+
+        # Which group wins? Ask twice: post-quantum first (what browsers send),
+        # then classical first (does the server enforce its own preference?).
+        sup_pq = [g for g in supported if g in PQ_GROUPS]
+        sup_other = [g for g in supported if g not in PQ_GROUPS]
+        info = {"groups": groups, "selected_pq_first": None, "selected_pq_first_kind": None,
+                "selected_classical_first": None, "pq_enforced": False}
+        if supported:
+            first = self._probe13(sup_pq + sup_other)
+            if first.ok and first.group is not None:
+                info["selected_pq_first"] = registry.group_name(first.group)
+                info["selected_pq_first_kind"] = registry.group_kind(first.group)
+            if sup_pq and sup_other:
+                second = self._probe13(sup_other + sup_pq)
+                if second.ok and second.group is not None:
+                    info["selected_classical_first"] = registry.group_name(second.group)
+                    info["pq_enforced"] = registry.group_kind(second.group) in registry.PQ_KINDS
+            elif first.ok and first.group is not None:
+                info["selected_classical_first"] = info["selected_pq_first"]
+                info["pq_enforced"] = bool(sup_pq)
+
+        # Cipher suites: offer everything, strike the winner, repeat.
+        remaining, ciphers = list(TLS13_SUITES), []
+        while remaining and supported:
+            res = self._probe13(supported, remaining)
+            if not (res.ok and res.cipher in remaining):
+                break
+            ciphers.append(registry.describe_cipher(res.cipher))
+            remaining.remove(res.cipher)
+        info["ciphers"] = ciphers
+        return info
+
+    def legacy(self, version):
+        """Enumerate cipher suites and curves at the highest pre-1.3 version."""
+        info = {"version": registry.VERSIONS[version], "ciphers": [], "curves": [],
+                "default_curve": None, "dh_bits": None, "kex_signature": None}
+        certs = []
+        remaining = list(LEGACY_SUITES)
+        while remaining:
+            res = self._probe_legacy(version, remaining, full=True)
+            if not (res.ok and res.version == version and res.cipher in remaining):
+                break
+            desc = registry.describe_cipher(res.cipher)
+            info["ciphers"].append(desc)
+            remaining.remove(res.cipher)
+            certs = certs or res.certs
+            if res.kex_curve is not None and info["default_curve"] is None:
+                info["default_curve"] = registry.group_name(res.kex_curve)
+            if res.dh_bits and (info["dh_bits"] is None or res.dh_bits < info["dh_bits"]):
+                info["dh_bits"] = res.dh_bits
+            if res.kex_sig is not None and info["kex_signature"] is None:
+                info["kex_signature"] = registry.SIG_SCHEMES.get(res.kex_sig, "0x%04X" % res.kex_sig)
+
+        ecdhe = [int(c["id"], 16) for c in info["ciphers"] if c["kex"] == "ECDHE"]
+        if ecdhe:
+            with ThreadPoolExecutor(self.workers) as pool:
+                replies = list(pool.map(
+                    lambda g: self._probe_legacy(version, ecdhe, groups=[g], full=True), registry.TLS12_CURVES))
+            info["curves"] = [registry.group_name(g) for g, r in zip(registry.TLS12_CURVES, replies)
+                              if r.ok and r.kex_curve == g]
+        return info, certs
+
+    def _wrap(self, context, alpn):
+        context.set_alpn_protocols(alpn)
+        sock = socket.create_connection((self.address, self.port), timeout=self.timeout)
+        try:
+            return context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
+
+    def full_handshake(self):
+        """Complete a real handshake with the stdlib to read the certificate
+        chain (encrypted in TLS 1.3), check trust, and learn the ALPN protocol."""
+        conn = {"library": ssl.OPENSSL_VERSION}
+        cert = {"chain": [], "trusted": None, "trust_error": None}
+        ders = []
+        try:
+            with self._wrap(ssl.create_default_context(), ["h2", "http/1.1"]) as tls:
+                cert["trusted"] = True
+                ders = self._chain(tls)
+                self._describe_conn(tls, conn)
+        except ssl.SSLCertVerificationError as exc:
+            cert["trusted"] = False
+            cert["trust_error"] = exc.verify_message or str(exc)
+        except (OSError, ssl.SSLError) as exc:
+            conn["error"] = str(exc)
+        if not ders:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            try:
+                ctx.set_ciphers("ALL:@SECLEVEL=0")
+                ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+            except (ssl.SSLError, ValueError):
+                pass
+            try:
+                with self._wrap(ctx, ["h2", "http/1.1"]) as tls:
+                    ders = self._chain(tls)
+                    self._describe_conn(tls, conn)
+                    conn.pop("error", None)
+            except (OSError, ssl.SSLError) as exc:
+                conn.setdefault("error", str(exc))
+        return conn, cert, ders
+
+    @staticmethod
+    def _chain(tls):
+        getter = getattr(tls, "get_unverified_chain", None)
+        chain = getter() if getter else None
+        if chain:
+            return [c if isinstance(c, bytes) else c.public_bytes() for c in chain]
+        leaf = tls.getpeercert(binary_form=True)
+        return [leaf] if leaf else []
+
+    @staticmethod
+    def _describe_conn(tls, conn):
+        cipher = tls.cipher() or (None, None, None)
+        conn.update({"version": tls.version(), "cipher": cipher[0], "alpn": tls.selected_alpn_protocol()})
+        group = getattr(tls, "group", None)  # Python 3.15+
+        if callable(group):
+            try:
+                conn["group"] = group()
+            except (ssl.SSLError, ValueError):
+                pass
+
+    def http(self):
+        """One HEAD request to fingerprint the serving stack."""
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            with self._wrap(ctx, ["http/1.1"]) as tls:
+                tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: pq-scan/1.0\r\n"
+                             "Accept: */*\r\nConnection: close\r\n\r\n" % self.host).encode())
+                data = b""
+                while b"\r\n\r\n" not in data and len(data) < 65536:
+                    chunk = tls.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+        except (OSError, ssl.SSLError):
+            return None
+        lines = data.split(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
+        if not lines or not lines[0].startswith("HTTP/"):
+            return None
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers.setdefault(key.strip().lower(), value.strip()[:300])
+        parts = lines[0].split(" ", 2)
+        alt_svc = headers.get("alt-svc")
+        return {
+            "status": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+            "server": headers.get("server"),
+            "powered_by": headers.get("x-powered-by"),
+            "via": headers.get("via"),
+            "hsts": headers.get("strict-transport-security"),
+            "alt_svc": alt_svc,
+            "http3": bool(alt_svc and re.search(r"\bh3(-\d+)?=", alt_svc)),
+            "stack": fingerprint_stack(headers),
+        }
+
+    # -- driver ------------------------------------------------------------
+    def run(self):
+        started = time.time()
+        result = {
+            "target": target_key(self.host, self.port), "host": self.host, "port": self.port,
+            "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "status": "error", "error": None,
+        }
+        try:
+            addrs = _resolve(self.host, self.port)
+        except OSError as exc:
+            result["error"] = "DNS lookup failed: %s" % (exc.strerror or exc)
+            return result
+        result["addresses"] = addrs
+        self.address, err = _pick_address(addrs, self.port, self.timeout)
+        if not self.address:
+            result["error"] = "TCP connection to port %d failed: %s" % (self.port, err)
+            return result
+        result["address"] = self.address
+
+        result["protocols"], raw = self.protocols()
+        if not any(raw.values()):
+            details = {p["detail"] for p in result["protocols"]}
+            result["error"] = "No TLS handshake succeeded (%s)" % "; ".join(sorted(details))
+            return result
+        result["status"] = "ok"
+
+        result["tls13"] = self.tls13() if raw[0x0304] else None
+        certs = []
+        legacy_versions = [v for v in reversed(LEGACY_VERSIONS) if raw[v]]
+        if legacy_versions:
+            result["tls12"], certs = self.legacy(legacy_versions[0])
+        else:
+            result["tls12"] = None
+
+        conn, cert, ders = self.full_handshake()
+        cert["chain"] = certinfo.describe_chain(ders or certs)
+        cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
+        result["connection"] = conn
+        result["certificate"] = cert
+        result["http"] = self.http()
+        result["assessment"] = assess.assess(result)
+        result["duration_s"] = round(time.time() - started, 1)
+        return result
+
+
+_STACK_HINTS = [
+    ("cf-ray", None, "Cloudflare"),
+    ("x-amz-cf-id", None, "Amazon CloudFront"),
+    ("x-amz-request-id", None, "Amazon S3"),
+    ("x-served-by", "cache-", "Fastly"),
+    ("x-akamai-transformed", None, "Akamai"),
+    ("x-vercel-id", None, "Vercel"),
+    ("x-nf-request-id", None, "Netlify"),
+    ("x-github-request-id", None, "GitHub"),
+    ("x-azure-ref", None, "Azure Front Door"),
+    ("x-goog-generation", None, "Google Cloud Storage"),
+    ("fly-request-id", None, "Fly.io"),
+    ("server", "cloudflare", "Cloudflare"),
+    ("server", "akamaighost", "Akamai"),
+    ("server", "cloudfront", "Amazon CloudFront"),
+    ("server", "awselb", "AWS Elastic Load Balancing"),
+    ("server", "gws", "Google Front End"),
+    ("server", "gse", "Google Front End"),
+    ("server", "esf", "Google Front End"),
+    ("server", "nginx", "nginx"),
+    ("server", "openresty", "OpenResty (nginx)"),
+    ("server", "apache", "Apache httpd"),
+    ("server", "microsoft-iis", "Microsoft IIS"),
+    ("server", "litespeed", "LiteSpeed"),
+    ("server", "caddy", "Caddy"),
+    ("server", "envoy", "Envoy"),
+    ("server", "varnish", "Varnish"),
+    ("via", "varnish", "Varnish"),
+    ("via", "google", "Google Front End"),
+    ("server", "gitlab", "GitLab Pages"),
+]
+
+
+def fingerprint_stack(headers):
+    found = []
+    for header, needle, label in _STACK_HINTS:
+        value = headers.get(header)
+        if value is not None and (needle is None or needle in value.lower()) and label not in found:
+            found.append(label)
+    return found
+
+
+def scan(target, timeout=8.0):
+    host, port = parse_target(target)
+    try:
+        return Scanner(host, port, timeout=timeout).run()
+    except Exception as exc:  # never let one host abort a batch
+        return {"target": target_key(host, port), "host": host, "port": port, "status": "error",
+                "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "error": "scanner error: %s: %s" % (type(exc).__name__, exc)}
