@@ -1,0 +1,303 @@
+/* PQ Scan front end. Everything rendered from data/results.json.
+   Scan data contains strings chosen by remote servers (headers, certificate
+   names), so the DOM is built with textContent only; never innerHTML. */
+(function () {
+  "use strict";
+
+  var state = { report: null, text: "", chip: "all" };
+  var $ = function (id) { return document.getElementById(id); };
+
+  function h(tag, attrs) {
+    var el = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      if (k === "class") el.className = attrs[k];
+      else if (k === "text") el.textContent = attrs[k];
+      else el.setAttribute(k, attrs[k]);
+    });
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child == null || child === false) continue;
+      el.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return el;
+  }
+
+  function tag(text, cls) { return h("span", { class: "tag" + (cls ? " " + cls : ""), text: text }); }
+  function gradeClass(g) { return "g-" + (g === "A+" ? "Ap" : g || "err"); }
+  function fmtDate(iso) {
+    var d = new Date(iso);
+    return isNaN(d) ? (iso || "") : d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
+  function day(iso) { return (iso || "").slice(0, 10); }
+
+  function table(headers, rows) {
+    var thead = h("tr");
+    headers.forEach(function (t) { thead.appendChild(h("th", { text: t })); });
+    var tbody = h("tbody");
+    rows.forEach(function (cells) {
+      var tr = h("tr");
+      cells.forEach(function (c) {
+        tr.appendChild(c instanceof Node ? h("td", null, c) : h("td", { class: c && c.mono ? "mono" : "", text: c && c.mono ? c.mono : String(c == null ? "" : c) }));
+      });
+      tbody.appendChild(tr);
+    });
+    return h("div", { class: "scroll" }, h("table", null, h("thead", null, thead), tbody));
+  }
+  function kv(pairs) {
+    var dl = h("dl", { class: "kv" });
+    pairs.forEach(function (p) {
+      if (p[1] == null || p[1] === "") return;
+      dl.appendChild(h("dt", { text: p[0] }));
+      dl.appendChild(h("dd", { text: String(p[1]) }));
+    });
+    return dl;
+  }
+
+  var KIND_LABEL = { "pq-hybrid": "post-quantum hybrid", "pq": "post-quantum", "pq-draft": "obsolete draft", "classical": "classical" };
+  var KIND_CLASS = { "pq-hybrid": "good", "pq": "good", "pq-draft": "warn", "classical": "" };
+
+  function category(r) {
+    if (r.status !== "ok") return "error";
+    return r.assessment.key_exchange === "pq" ? "pq" : "classical";
+  }
+
+  function cipherRows(list) {
+    return list.map(function (c) {
+      var notes = c.weak.length ? tag(c.weak.join(", "), "bad") : (c.forward_secrecy ? "" : tag("no forward secrecy", "warn"));
+      return [{ mono: c.name }, c.kex, c.key_bits + "-bit", "~" + c.quantum_bits + "-bit", notes];
+    });
+  }
+
+  function details(r) {
+    var body = h("div", { class: "body" });
+    if (r.status !== "ok") {
+      body.appendChild(h("p", { class: "errbox", text: r.error || "Scan failed." }));
+      body.appendChild(kv([["Scanned", fmtDate(r.scanned_at)], ["Address", r.address]]));
+      return body;
+    }
+    var a = r.assessment;
+    body.appendChild(h("p", { class: "summary-line" }, h("strong", { text: a.verdict + ". " }), a.summary));
+
+    var ul = h("ul", { class: "findings" });
+    a.findings.forEach(function (f) {
+      ul.appendChild(h("li", { class: "finding " + f.severity },
+        h("span", { class: "sev", text: f.severity }),
+        h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
+    });
+    body.appendChild(ul);
+
+    body.appendChild(h("h3", { text: "Protocol versions" }));
+    body.appendChild(table(["Version", "Accepted", "Server response"], r.protocols.map(function (p) {
+      return [p.id, h("span", { class: p.supported ? "yes" : "no", text: p.supported ? "Yes" : "No" }), p.detail || ""];
+    })));
+
+    body.appendChild(h("h3", { text: "TLS 1.3 key exchange groups" }));
+    if (r.tls13) {
+      var sup = r.tls13.groups.filter(function (g) { return g.supported; });
+      var unsup = r.tls13.groups.filter(function (g) { return !g.supported; });
+      body.appendChild(kv([
+        ["Chosen when PQ is listed first", r.tls13.selected_pq_first],
+        ["Chosen when classical is listed first", r.tls13.selected_classical_first],
+        ["Server enforces PQ preference", r.tls13.selected_classical_first ? (r.tls13.pq_enforced ? "Yes" : "No") : null]
+      ]));
+      body.appendChild(table(["Group", "Code point", "Type", "Notes"], sup.map(function (g) {
+        return [{ mono: g.name }, { mono: g.id }, tag(KIND_LABEL[g.kind], KIND_CLASS[g.kind]), g.note];
+      })));
+      if (unsup.length) {
+        var det = h("details", null, h("summary", { class: "muted", text: "Probed but not accepted (" + unsup.length + ")" }));
+        var pills = h("div", { class: "pills" });
+        unsup.forEach(function (g) { pills.appendChild(tag(g.name)); });
+        det.appendChild(pills);
+        body.appendChild(det);
+      }
+      body.appendChild(h("h3", { text: "TLS 1.3 cipher suites (server order)" }));
+      body.appendChild(table(["Suite", "Key exchange", "Key", "vs. Grover", ""], cipherRows(r.tls13.ciphers)));
+    } else {
+      body.appendChild(h("p", { class: "muted", text: "TLS 1.3 is not enabled, so no ML-KEM group can be negotiated." }));
+    }
+
+    if (r.tls12) {
+      body.appendChild(h("h3", { text: r.tls12.version + " cipher suites (server order)" }));
+      body.appendChild(table(["Suite", "Key exchange", "Key", "vs. Grover", ""], cipherRows(r.tls12.ciphers)));
+      body.appendChild(kv([
+        ["ECDHE curves", r.tls12.curves.join(", ")],
+        ["Default curve", r.tls12.default_curve],
+        ["DHE prime size", r.tls12.dh_bits ? r.tls12.dh_bits + " bits" : null],
+        ["Key exchange signature", r.tls12.kex_signature]
+      ]));
+    }
+
+    var cert = r.certificate || {};
+    body.appendChild(h("h3", { text: "Certificate chain" }));
+    if (cert.chain && cert.chain.length) {
+      body.appendChild(kv([["Trusted by scanner", cert.trusted == null ? "not checked" : (cert.trusted ? "Yes" : "No: " + (cert.trust_error || "validation failed"))]]));
+      body.appendChild(table(["#", "Subject", "Issuer", "Public key", "Signature", "Valid until"], cert.chain.map(function (c, i) {
+        if (c.error) return [i, c.error, "", "", "", ""];
+        var key = c.key_type + (c.key_bits ? " " + c.key_bits : "");
+        return [i, c.subject_cn || c.subject, c.issuer_cn || c.issuer,
+          tag(key, c.key_post_quantum ? "good" : ""), tag(c.signature_algorithm, c.signature_post_quantum ? "good" : ""), day(c.not_after)];
+      })));
+      var leaf = cert.chain[0];
+      if (!leaf.error) body.appendChild(kv([
+        ["Names", leaf.san.slice(0, 12).join(", ") + (leaf.san_count > 12 ? " (+" + (leaf.san_count - 12) + " more)" : "")],
+        ["SHA-256 fingerprint", leaf.sha256]
+      ]));
+    } else {
+      body.appendChild(h("p", { class: "muted", text: "Certificate could not be retrieved" + (r.connection && r.connection.error ? ": " + r.connection.error : ".") }));
+    }
+
+    body.appendChild(h("h3", { text: "Serving stack" }));
+    var http = r.http || {}, conn = r.connection || {};
+    body.appendChild(kv([
+      ["Identified as", (http.stack || []).join(", ")],
+      ["Server header", http.server], ["X-Powered-By", http.powered_by], ["Via", http.via],
+      ["HTTP status", http.status], ["ALPN", conn.alpn],
+      ["HTTP/3 advertised", http.status ? (http.http3 ? "Yes" : "No") : null],
+      ["Alt-Svc", http.alt_svc], ["HSTS", http.hsts],
+      ["Scanner's own handshake", conn.version ? conn.version + ", " + conn.cipher + (conn.group ? ", " + conn.group : "") : null],
+      ["IP address scanned", r.address + (r.addresses && r.addresses.length > 1 ? " (of " + r.addresses.length + ")" : "")],
+      ["Scanned", fmtDate(r.scanned_at) + " in " + r.duration_s + " s"]
+    ]));
+    return body;
+  }
+
+  function card(r) {
+    var ok = r.status === "ok";
+    var a = r.assessment || {};
+    var tags = h("div", { class: "tags" });
+    if (ok) {
+      var pq = a.key_exchange === "pq";
+      tags.appendChild(tag(a.default_group || "no TLS 1.3", pq ? "good" : (a.key_exchange === "pq-draft" ? "warn" : "bad")));
+      r.protocols.forEach(function (p) {
+        if (p.supported) tags.appendChild(tag(p.id, /1\.[23]/.test(p.id) ? "" : "warn"));
+      });
+      var leaf = r.certificate && r.certificate.chain && r.certificate.chain[0];
+      if (leaf && !leaf.error) tags.appendChild(tag(leaf.key_type + (leaf.key_bits ? " " + leaf.key_bits : ""), leaf.key_post_quantum ? "good" : ""));
+      ((r.http && r.http.stack) || []).slice(0, 1).forEach(function (s) { tags.appendChild(tag(s, "info")); });
+    }
+    var el = h("details", { class: "site", id: "site-" + r.target },
+      h("summary", null,
+        h("span", { class: "grade " + gradeClass(ok ? a.grade : null), "aria-label": ok ? "Grade " + a.grade : "Scan error", text: ok ? a.grade : "!" }),
+        h("div", null, h("div", { class: "host", text: r.target }),
+          h("div", { class: "verdict", text: ok ? a.verdict : "Scan failed: " + (r.error || "") })),
+        tags));
+    // Build the heavy detail DOM only when first opened.
+    el.addEventListener("toggle", function () {
+      if (el.open && !el.dataset.built) { el.appendChild(details(r)); el.dataset.built = "1"; }
+      if (el.open) history.replaceState(null, "", "#" + encodeURIComponent(r.target));
+    });
+    return el;
+  }
+
+  function haystack(r) {
+    if (!r._hay) {
+      var a = r.assessment || {}, http = r.http || {};
+      var groups = r.tls13 ? r.tls13.groups.filter(function (g) { return g.supported; }).map(function (g) { return g.name; }) : [];
+      r._hay = [r.target, a.grade, { pq: "post-quantum pq", classical: "classical", error: "error" }[category(r)], a.verdict, a.default_group, http.server, (http.stack || []).join(" "), groups.join(" "),
+        (r.protocols || []).filter(function (p) { return p.supported; }).map(function (p) { return p.id; }).join(" "), r.error]
+        .join(" ").toLowerCase();
+    }
+    return r._hay;
+  }
+
+  function render() {
+    var results = state.report ? state.report.results : [];
+    var box = $("results");
+    box.textContent = "";
+    var words = state.text.toLowerCase().split(/\s+/).filter(Boolean);
+    var shown = results.filter(function (r) {
+      if (state.chip !== "all" && category(r) !== state.chip) return false;
+      var hay = haystack(r);
+      return words.every(function (w) { return hay.indexOf(w) !== -1; });
+    });
+    shown.forEach(function (r) { box.appendChild(card(r)); });
+    var empty = $("empty");
+    empty.hidden = shown.length > 0;
+    empty.textContent = results.length ? "No sites match this filter." : "No scan results yet. Use the form above to scan a site.";
+  }
+
+  function openHash() {
+    var want;
+    try { want = decodeURIComponent(location.hash.slice(1)); } catch (e) { return; }
+    var target = want && document.getElementById("site-" + want);
+    if (target) { target.open = true; target.scrollIntoView({ block: "start" }); }
+  }
+
+  function renderSummary() {
+    var results = state.report.results, counts = { pq: 0, classical: 0, error: 0 };
+    results.forEach(function (r) { counts[category(r)]++; });
+    var box = $("summary");
+    box.textContent = "";
+    [[results.length, "sites scanned"], [counts.pq, "with post-quantum key exchange"],
+     [counts.classical, "classical only"], [counts.error, "could not be scanned"]].forEach(function (s) {
+      box.appendChild(h("div", { class: "stat" }, h("b", { text: String(s[0]) }), h("span", { text: s[1] })));
+    });
+    var chips = $("chips");
+    chips.textContent = "";
+    [["all", "All"], ["pq", "Post-quantum"], ["classical", "Classical only"], ["error", "Errors"]].forEach(function (c) {
+      var b = h("button", { type: "button", class: "chip", "aria-pressed": String(state.chip === c[0]), text: c[1] });
+      b.addEventListener("click", function () { state.chip = c[0]; renderSummary(); render(); });
+      chips.appendChild(b);
+    });
+    $("foot-meta").textContent = "Last scan " + fmtDate(state.report.generated_at) + " · pq-scan " + (state.report.scanner_version || "");
+    if (/^https:\/\//.test(state.report.project_url || "")) {
+      $("foot-src").href = state.report.project_url;
+      $("foot-src").hidden = false;
+    }
+  }
+
+  // Mirrors scanner.scan.parse_target: scheme and path are dropped, host[:port] kept.
+  function parseTarget(text) {
+    var m = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^\/:?#\s]+)(?::(\d{1,5}))?(?:[\/?#].*)?$/i.exec(text.trim());
+    if (!m) return null;
+    var host = m[1].toLowerCase().replace(/\.$/, "");
+    if (!/^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(host)) return null;
+    var port = m[2] ? Number(m[2]) : 443;
+    if (port < 1 || port > 65535) return null;
+    return port === 443 ? host : host + ":" + port;
+  }
+
+  function onScan(ev) {
+    ev.preventDefault();
+    var help = $("scan-help");
+    help.className = "help";
+    help.textContent = "";
+    var target = parseTarget($("scan-input").value);
+    if (!target) {
+      help.className = "help err";
+      help.textContent = "Enter a public host name such as example.com or example.com:8443.";
+      return;
+    }
+    var existing = state.report && state.report.results.some(function (r) { return r.target === target; });
+    var project = state.report && /^https:\/\//.test(state.report.project_url || "") ? state.report.project_url : null;
+    if (existing) {
+      help.appendChild(document.createTextNode("Already scanned, shown below. "));
+      state.text = ""; $("filter").value = ""; state.chip = "all"; renderSummary();
+      render();
+      history.replaceState(null, "", "#" + encodeURIComponent(target));
+      openHash();
+    }
+    if (project) {
+      var url = project.replace(/\/$/, "") + "/-/pipelines/new?ref=" + encodeURIComponent(state.report.ref || "main") +
+        "&var[TARGETS]=" + encodeURIComponent(target);
+      help.appendChild(h("a", { href: url, target: "_blank", rel: "noopener", text: (existing ? "Rescan " : "Start a scan of ") + target }));
+      help.appendChild(document.createTextNode(" opens this project's pipeline form with the host filled in. Press \"New pipeline\" there (project members only); the result appears here in a couple of minutes."));
+    } else {
+      help.appendChild(document.createTextNode("Scans run in the project's CI pipeline. Locally, run "));
+      help.appendChild(h("code", { text: "python -m scanner " + target }));
+      help.appendChild(document.createTextNode("."));
+    }
+  }
+
+  $("scan-form").addEventListener("submit", onScan);
+  $("filter").addEventListener("input", function (e) { state.text = e.target.value; render(); });
+  window.addEventListener("hashchange", openHash);
+
+  fetch("data/results.json", { cache: "no-store" })
+    .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
+    .then(function (report) { state.report = report; renderSummary(); render(); openHash(); })
+    .catch(function () {
+      state.report = { results: [], project_url: "" };
+      render();
+    });
+})();

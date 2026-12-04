@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PQ Scan: is this site quantum-safe?</title>
+<meta name="description" content="Scans websites for post-quantum TLS: ML-KEM key exchange, TLS versions, cipher suites, certificates and serving stack.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Post-quantum TLS scanner</p>
+    <h1>Is this site quantum-safe?</h1>
+    <p class="lede">Checks whether a server negotiates ML-KEM key exchange, which TLS versions, groups and
+      cipher suites it accepts, what its certificate is signed with, and what software is serving it.</p>
+    <form id="scan-form" class="scan" autocomplete="off">
+      <label for="scan-input">Scan a site</label>
+      <div class="scan-row">
+        <input id="scan-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
+               placeholder="example.com or example.com:8443" aria-describedby="scan-help">
+        <button type="submit">Scan</button>
+      </div>
+      <p id="scan-help" class="help"></p>
+    </form>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="summary" class="summary" aria-label="Summary"></section>
+
+  <section aria-label="Results">
+    <div class="toolbar">
+      <input id="filter" type="search" placeholder="Filter by host, group, stack..." aria-label="Filter results">
+      <div id="chips" class="chips" role="group" aria-label="Filter by verdict"></div>
+    </div>
+    <div id="results" class="results" aria-live="polite"></div>
+    <p id="empty" class="empty" hidden></p>
+  </section>
+
+  <section class="about">
+    <h2>How to read the results</h2>
+    <div class="cols">
+      <div>
+        <h3>What "quantum-safe" means here</h3>
+        <p>A large quantum computer running Shor's algorithm breaks RSA, Diffie-Hellman and elliptic curves.
+          Two parts of TLS depend on them, with very different urgency:</p>
+        <ul>
+          <li><strong>Key exchange</strong> is urgent. An attacker can record traffic today and decrypt it
+            once a quantum computer exists ("harvest now, decrypt later"). The fix is an ML-KEM group
+            (FIPS 203) in TLS 1.3, normally the hybrid <code>X25519MLKEM768</code>.</li>
+          <li><strong>Authentication</strong> (the certificate) can only be attacked live, after such a
+            computer exists. Public CAs do not issue ML-DSA (FIPS 204) certificates yet, so a classical
+            certificate is expected and does not lower the grade below A.</li>
+          <li><strong>Symmetric ciphers</strong> are only mildly affected (Grover's algorithm). AES-256 and
+            ChaCha20 keep a comfortable margin; AES-128 is still accepted by NIST but not by CNSA 2.0.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Grades</h3>
+        <dl class="grades">
+          <dt><span class="grade g-Ap">A+</span></dt><dd>Post-quantum key exchange by default and a post-quantum certificate chain.</dd>
+          <dt><span class="grade g-A">A</span></dt><dd>Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers.</dd>
+          <dt><span class="grade g-B">B</span></dt><dd>Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, or a classical server preference hold it back.</dd>
+          <dt><span class="grade g-C">C</span></dt><dd>No post-quantum key exchange; otherwise modern TLS 1.3.</dd>
+          <dt><span class="grade g-D">D</span></dt><dd>No post-quantum key exchange and a dated setup (no TLS 1.3, TLS 1.0/1.1, weak ciphers).</dd>
+          <dt><span class="grade g-F">F</span></dt><dd>Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers.</dd>
+        </dl>
+      </div>
+    </div>
+    <h3>How the scan works</h3>
+    <p>A static page cannot open raw TLS connections, so scans run in this project's GitLab CI pipeline and
+      the page shows the stored results. The scanner sends hand-built TLS ClientHello messages, one per
+      question. For TLS 1.3 it offers a single group with an empty key share; a server that supports the
+      group replies with a HelloRetryRequest naming it, which reveals ML-KEM support without completing a
+      handshake. Cipher suites are enumerated by offering everything and striking each winner. TLS 1.2
+      curves, DH sizes and signatures come from the plaintext ServerKeyExchange. One ordinary handshake
+      reads the certificate chain, and one <code>HEAD /</code> request reads the server headers.</p>
+    <p class="muted">Limits: TLS over TCP only (HTTP/3 is noted but not probed), one IP address per host,
+      and results reflect what the scanner saw from the CI runner's network at scan time. Only scan hosts
+      you are entitled to test.</p>
+  </section>
+</main>
+
+<footer class="wrap foot">
+  <span id="foot-meta"></span>
+  <a id="foot-json" href="data/results.json">Raw JSON</a>
+  <a id="foot-src" hidden>Source</a>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
