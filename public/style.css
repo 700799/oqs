@@ -134,3 +134,21 @@ td.mono { white-space: nowrap; }
 .scan-check { margin-top: 12px; min-height: 0; }
 .scan button:disabled { opacity: .6; cursor: progress; }
 [hidden] { display: none !important; }
+.captcha { display: flex; flex-wrap: wrap; gap: 12px 16px; align-items: flex-end; margin-top: 14px; }
+.captcha img { border-radius: 8px; background: #e8e8e8; image-rendering: auto; }
+.captcha label { font-weight: 500; font-size: .9rem; }
+.captcha .scan-row { max-width: 320px; }
+.captcha input { letter-spacing: .2em; text-transform: uppercase; }
+.scan button.ghost { background: transparent; color: #fff; border: 1px solid #ffffff60; font-weight: 500; padding: 12px 14px; white-space: nowrap; }
+.scan button.ghost:hover { background: #ffffff1a; }
+.features { display: grid; gap: 8px; margin-top: 10px; }
+.feature { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.feature-head { display: flex; gap: 10px; align-items: center; }
+.feature-head .tag { min-width: 4.6em; text-align: center; font-weight: 700; }
+.feature p { margin: 4px 0 0; font-size: .9rem; overflow-wrap: anywhere; }
+.feature-found { font-family: var(--mono); font-size: .84rem !important; }
+.feature-what { color: var(--muted); }
+.feature-what span { font-weight: 600; color: var(--ink); }
+.glossary td { padding: 9px 14px 9px 0; }
+.glossary td:first-child { min-width: 190px; }
+.glossary td:nth-child(2) { min-width: 300px; }

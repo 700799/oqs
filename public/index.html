@@ -23,6 +23,16 @@
                placeholder="example.com, ssh://host, ike://vpn-host, smtp://mx-host" aria-describedby="scan-help">
         <button id="scan-button" type="submit">Scan</button>
       </div>
+      <div id="captcha-row" class="captcha" hidden>
+        <img id="captcha-img" width="220" height="76" alt="Verification image with five letters and digits">
+        <div>
+          <label for="captcha-input">Type the characters shown</label>
+          <div class="scan-row">
+            <input id="captcha-input" type="text" maxlength="8" spellcheck="false" autocapitalize="characters" autocomplete="off">
+            <button id="captcha-new" type="button" class="ghost">New image</button>
+          </div>
+        </div>
+      </div>
       <div id="scan-check" class="scan-check"></div>
       <p id="scan-help" class="help" role="status"></p>
     </form>
@@ -71,6 +81,47 @@
         </dl>
       </div>
     </div>
+    <h3>Quantum-safe features, and what each one does</h3>
+    <p>Every result has a "Quantum-safe features" checklist. These are the items on it:</p>
+    <div class="scroll"><table class="glossary">
+      <thead><tr><th>Feature</th><th>What it does</th><th>Where</th></tr></thead>
+      <tbody>
+        <tr><td><strong>ML-KEM key exchange</strong><br><span class="muted">FIPS 203, formerly Kyber</span></td>
+          <td>Agrees the session's secret key with a lattice-based method that Shor's algorithm cannot break.
+            Stops "harvest now, decrypt later": traffic recorded today stays unreadable to a future quantum computer.</td>
+          <td>TLS 1.3, SSH, IKEv2</td></tr>
+        <tr><td><strong>Hybrid key exchange</strong><br><span class="muted"><code>X25519MLKEM768</code>, <code>SecP256r1MLKEM768</code>, <code>SecP384r1MLKEM1024</code>, <code>mlkem768x25519-sha256</code></span></td>
+          <td>Runs a classical exchange and ML-KEM together and mixes both into the key. An attacker must break
+            both, so the connection is never weaker than today's even if a flaw is found in the new algorithm.</td>
+          <td>TLS 1.3, SSH, IKEv2</td></tr>
+        <tr><td><strong>Post-quantum by default</strong></td>
+          <td>The server picks the post-quantum group whenever a client offers it, so current browsers get
+            protection automatically.</td><td>TLS 1.3</td></tr>
+        <tr><td><strong>TLS 1.3</strong></td>
+          <td>The only TLS version that can carry ML-KEM. Also guarantees forward secrecy and protects the
+            negotiation against downgrade attacks.</td><td>TLS</td></tr>
+        <tr><td><strong>Forward secrecy</strong></td>
+          <td>A fresh, throw-away key pair for every session. Breaking the server's long-term key later does
+            not unlock past sessions; each recorded session must be attacked separately.</td><td>TLS, SSH, IKEv2</td></tr>
+        <tr><td><strong>ML-DSA / SLH-DSA certificates</strong><br><span class="muted">FIPS 204 (Dilithium), FIPS 205 (SPHINCS+)</span></td>
+          <td>Signatures a quantum computer cannot forge, used to prove the server's identity. Prevents future
+            impersonation. Public CAs do not issue these yet, so "No" is normal today.</td><td>TLS certificates</td></tr>
+        <tr><td><strong>256-bit symmetric encryption</strong><br><span class="muted">AES-256, ChaCha20</span></td>
+          <td>Grover's algorithm at most halves effective key length, so 256-bit keys keep about 128 bits of
+            security against a quantum attacker.</td><td>TLS, SSH, IKEv2</td></tr>
+        <tr><td><strong>SHA-384 hashing</strong></td>
+          <td>A wider margin against quantum collision and preimage searches in the handshake and key
+            derivation. Required by CNSA 2.0.</td><td>TLS</td></tr>
+        <tr><td><strong>Streamlined NTRU Prime hybrid</strong><br><span class="muted"><code>sntrup761x25519-sha512</code></span></td>
+          <td>The post-quantum hybrid OpenSSH shipped before ML-KEM was standardised. Still considered sound.</td><td>SSH</td></tr>
+        <tr><td><strong>Additional key exchange</strong><br><span class="muted">RFC 9370, with RFC 9242</span></td>
+          <td>Lets an IPsec gateway add ML-KEM on top of classical Diffie-Hellman when a tunnel is set up. The
+            intermediate exchange carries the larger post-quantum keys.</td><td>IKEv2</td></tr>
+        <tr><td><strong>Post-quantum preshared keys</strong><br><span class="muted">PPK, RFC 8784</span></td>
+          <td>Mixes a pre-shared secret into the tunnel keys, so an attacker without it cannot derive them even
+            after breaking Diffie-Hellman. Only protects peers configured with one.</td><td>IKEv2</td></tr>
+      </tbody>
+    </table></div>
     <h3>How the scan works</h3>
     <p>A static page cannot open raw TLS connections, so scans run in this project's GitLab CI pipeline and
       the page shows the stored results. The scanner sends hand-built TLS ClientHello messages, one per

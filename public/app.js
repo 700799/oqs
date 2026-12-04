@@ -85,6 +85,19 @@
         h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
     });
     body.appendChild(ul);
+    if (a.features && a.features.length) {
+      body.appendChild(h("h3", { text: "Quantum-safe features" }));
+      var STATUS = { yes: ["Yes", "good"], partial: ["Partly", "warn"], no: ["No", "bad"], unknown: ["Not visible", ""] };
+      var list = h("div", { class: "features" });
+      a.features.forEach(function (f) {
+        var st = STATUS[f.status] || STATUS.unknown;
+        list.appendChild(h("div", { class: "feature" },
+          h("div", { class: "feature-head" }, tag(st[0], st[1]), h("strong", { text: f.name })),
+          h("p", { class: "feature-found", text: f.detail }),
+          h("p", { class: "feature-what" }, h("span", { text: "What it does: " }), f.what)));
+      });
+      body.appendChild(list);
+    }
     if (r.ssh) return sshDetails(r, body);
     if (r.ike) return ikeDetails(r, body);
 
@@ -437,7 +450,7 @@
   }
 
   // ---- instant scanning: the site itself has /api/scan (Vercel or serve.py) ----
-  var instant = { on: false, sitekey: "", protocols: ["tls"] };
+  var instant = { on: false, sitekey: "", protocols: ["tls"], info: null, loadedAt: 0 };
   var STORE_KEY = "pqscan.results.v1";
 
   function loadSaved() {
@@ -479,9 +492,26 @@
     return step();
   }
 
+  function showCaptcha(info) {
+    instant.info = info;
+    instant.loadedAt = Date.now();
+    if (info.captcha_image && /^data:image\/png;base64,[A-Za-z0-9+\/=]+$/.test(info.captcha_image)) {
+      $("captcha-img").src = info.captcha_image;
+      $("captcha-input").value = "";
+      $("captcha-row").hidden = false;
+    }
+  }
+  function refreshCaptcha() {
+    return fetch("api/scan", { cache: "no-store" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (info) { showCaptcha(info); return info; });
+  }
+
   function setupInstant(info) {
     instant.on = true;
     instant.protocols = info.protocols || ["tls"];
+    showCaptcha(info);
+    $("captcha-new").addEventListener("click", function () { refreshCaptcha().then(function () { $("captcha-input").focus(); }); });
     if (info.turnstile_sitekey && /^[\w-]{10,80}$/.test(info.turnstile_sitekey)) {
       instant.sitekey = info.turnstile_sitekey;
       window.pqTurnstileReady = function () {
@@ -495,27 +525,40 @@
   }
 
   function instantScan(target) {
-    var token = "";
+    var token = "", info = instant.info, answer = $("captcha-input").value.trim();
     if (instant.sitekey) {
       token = direct.widget != null && window.turnstile ? window.turnstile.getResponse(direct.widget) : "";
       if (!token) { setHelp("Complete the verification below, then press Scan.", true); return; }
+    } else if (info && info.captcha_id) {
+      if (!answer) { setHelp("Type the characters from the image, then press Scan.", true); $("captcha-input").focus(); return; }
+      if (Date.now() - instant.loadedAt > ((info.valid_seconds || 600) - 30) * 1000) {
+        refreshCaptcha().then(function () { setHelp("That image had expired. Type the new one and press Scan.", true); $("captcha-input").focus(); });
+        return;
+      }
     }
     direct.busy = true; $("scan-button").disabled = true;
     setHelp("Preparing scan of " + target + "...");
     var done = function () { direct.busy = false; $("scan-button").disabled = false; };
-    fetch("api/scan", { cache: "no-store" })
-      .then(function (resp) { return resp.json(); })
-      .then(function (info) { return solve(info.challenge, info.difficulty).then(function (nonce) { return { challenge: info.challenge, nonce: nonce }; }); })
-      .then(function (work) {
+    solve(info.challenge, info.difficulty)
+      .then(function (nonce) {
         setHelp("Scanning " + target + "... this usually takes 5 to 30 seconds.");
         return fetch("api/scan", { method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ target: target, challenge: work.challenge, nonce: work.nonce, token: token }) });
+          body: JSON.stringify({ target: target, challenge: info.challenge, nonce: nonce, token: token,
+            captcha_id: info.captcha_id, captcha: answer }) });
       })
       .then(function (resp) { return resp.json().catch(function () { return {}; }).then(function (data) { return { ok: resp.ok, data: data }; }); })
       .then(function (out) {
         if (instant.sitekey && window.turnstile) window.turnstile.reset(direct.widget);
+        // The puzzle and image are single-use: always fetch fresh ones.
+        return refreshCaptcha().catch(function () {}).then(function () { return out; });
+      })
+      .then(function (out) {
         done();
-        if (!out.ok || !out.data.result) { setHelp(out.data.error || "The scan could not be completed.", true); return; }
+        if (!out.ok || !out.data.result) {
+          setHelp(out.data.error || "The scan could not be completed.", true);
+          if (out.data.captcha_failed) $("captcha-input").focus();
+          return;
+        }
         var r = out.data.result;
         addResult(r);
         setHelp(r.status === "ok" ? "Scan of " + r.target + " finished" + (out.data.cached ? " (result from the last 30 minutes)." : ".")

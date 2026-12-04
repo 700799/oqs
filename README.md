@@ -47,8 +47,12 @@ Bot and abuse protection in instant mode:
   single-use puzzle that expires in three minutes; about a second for a person,
   expensive for anyone scanning in bulk. No account or third party needed.
 * **Rate limits:** 5 scans per visitor and 40 overall per five minutes.
-* **Optional human check:** set `TURNSTILE_SECRET` and `TURNSTILE_SITE_KEY` to
-  add Cloudflare Turnstile on top.
+* **CAPTCHA:** every scan requires typing five characters from a generated,
+  distorted image (`scanner/captcha.py`). It is built in: no account, no third
+  party, one guess per image. It stops casual bots; it will not stop someone
+  running OCR, and it is not usable without sight. For a stronger and
+  accessible check, set `TURNSTILE_SECRET` and `TURNSTILE_SITE_KEY`, and
+  Cloudflare Turnstile replaces the image.
 * **Scanner rules:** public addresses and standard ports only, `denylist.txt`,
   TLS only unless `PUBLIC_PROTOCOLS` says otherwise (`tls,starttls,ssh,ike`),
   and a repeat scan of the same host within 30 minutes returns the cached result.
@@ -134,6 +138,25 @@ weak algorithms, C is clean but classical, D is classical with weak algorithms.
 
 Because the TLS group probes never complete a handshake, ML-KEM detection does not
 depend on the OpenSSL version of the machine running the scanner.
+
+### Quantum-safe feature checklist
+
+Every result lists each quantum-safe feature with Yes / Partly / No, what was
+found, and a plain-language "What it does". The page also has a glossary of all
+of them.
+
+| Feature | What it does |
+| --- | --- |
+| ML-KEM key exchange (FIPS 203) | Agrees the session key with a method Shor's algorithm cannot break; stops "harvest now, decrypt later" |
+| Hybrid key exchange (`X25519MLKEM768` etc.) | Classical and post-quantum exchange combined; an attacker must break both |
+| Post-quantum by default | Server picks the post-quantum group whenever a client offers it |
+| TLS 1.3 | The only TLS version that can carry ML-KEM |
+| Forward secrecy | Fresh key pair per session; a broken long-term key does not unlock past sessions |
+| ML-DSA / SLH-DSA certificate (FIPS 204 / 205) | Identity signatures a quantum computer cannot forge |
+| 256-bit symmetric encryption | Keeps ~128-bit security against Grover's algorithm |
+| SHA-384 handshake hashing | Wider margin against quantum hash attacks; CNSA 2.0 |
+| SSH: post-quantum hybrid, ML-KEM hybrid, post-quantum host key | The same protections for SSH sessions and host identity |
+| IKEv2: ML-KEM additional key exchange (RFC 9370), intermediate exchange (RFC 9242), PPK (RFC 8784) | Quantum-safe keying for IPsec tunnels |
 
 ### Grades
 
@@ -256,6 +279,7 @@ python -m unittest -v                                   # tests (loopback server
 api/scan.py           instant-scan endpoint (Vercel function)
 serve.py              run page + instant scanning on one machine
 scanner/webapi.py     instant-scan API logic and bot controls
+scanner/captcha.py    built-in image CAPTCHA
 worker/               optional gateway for one-click scans on GitLab Pages
 scanner/tlsprobe.py   ClientHello builder and server-flight parser
 scanner/scan.py       probe orchestration per host

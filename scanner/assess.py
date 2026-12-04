@@ -227,7 +227,7 @@ def assess(result):
 
     order = {BAD: 0, WARN: 1, GOOD: 2, INFO: 3}
     findings.sort(key=lambda f: order[f["severity"]])
-    return {
+    assessment = {
         "grade": grade,
         "verdict": verdict,
         "summary": summary,
@@ -236,6 +236,8 @@ def assess(result):
         "default_group": default_group,
         "findings": findings,
     }
+    assessment["features"] = tls_features(result, assessment)
+    return assessment
 
 
 def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary):
@@ -257,6 +259,12 @@ def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_sum
 
 
 def assess_ssh(result):
+    assessment = _assess_ssh(result)
+    assessment["features"] = ssh_features(result, assessment)
+    return assessment
+
+
+def _assess_ssh(result):
     """Grade an SSH server from its KEXINIT. Same scale as TLS."""
     ssh = result["ssh"]
     findings = []
@@ -337,6 +345,12 @@ def assess_ssh(result):
 
 
 def assess_ike(result):
+    assessment = _assess_ike(result)
+    assessment["features"] = ike_features(result, assessment)
+    return assessment
+
+
+def _assess_ike(result):
     """Grade an IKEv2 gateway from its IKE_SA_INIT behaviour."""
     ike = result["ike"]
     findings = []
@@ -410,3 +424,146 @@ def assess_ike(result):
                    "The gateway negotiates ML-KEM alongside classical Diffie-Hellman for peers that offer it.",
                    "Key exchange is classical only: tunnel traffic recorded today is exposed to future "
                    "quantum decryption" + (" unless peers use PPKs." if ike["ppk"] else "."))
+
+
+# --------------------------------------------------------------------------
+# Quantum-safe feature checklist: what each feature is, what it does, and
+# whether this server has it. Shown as its own table on every result.
+# --------------------------------------------------------------------------
+
+YES, NO, PARTIAL, UNKNOWN = "yes", "no", "partial", "unknown"
+
+WHAT = {
+    "pq_kex": "Agrees the session's secret key using ML-KEM (FIPS 203), a lattice-based method that Shor's "
+              "algorithm cannot break. This is what stops \"harvest now, decrypt later\": traffic recorded "
+              "today stays unreadable even to a future quantum computer.",
+    "hybrid": "Runs a classical key exchange (such as X25519) and a post-quantum one together and mixes both "
+              "results into the key. An attacker has to break both, so the connection is never weaker than "
+              "today's, even if a flaw is later found in the newer algorithm.",
+    "pq_default": "The server picks the post-quantum group whenever the client offers one, so current "
+                  "browsers get quantum-safe key exchange automatically instead of only on request.",
+    "tls13": "The only TLS version that can carry ML-KEM. It also removes key exchanges without forward "
+             "secrecy and protects the negotiation itself against downgrade attacks.",
+    "forward_secrecy": "Uses a fresh, throw-away key pair for every session. Stealing or later breaking the "
+                       "server's long-term key does not unlock past sessions; an attacker must attack each "
+                       "recorded session separately.",
+    "pq_auth": "Proves the server's identity with a signature a quantum computer cannot forge: ML-DSA "
+               "(FIPS 204) or SLH-DSA (FIPS 205). Without it, a future quantum attacker could impersonate "
+               "the server, but only in a live attack, not against recorded traffic.",
+    "sym256": "Encrypts the data with 256-bit keys (AES-256 or ChaCha20). Grover's algorithm at most halves "
+              "the effective key length, so 256-bit keys keep about 128 bits of security against a quantum "
+              "attacker.",
+    "hash384": "Uses SHA-384 for the handshake transcript and key derivation, keeping a wide margin against "
+               "quantum collision and preimage searches. Required by the CNSA 2.0 profile.",
+    "ssh_pq_kex": "Agrees the session key with a post-quantum hybrid (ML-KEM-768 or Streamlined NTRU Prime "
+                  "combined with X25519). Protects recorded SSH sessions, including passwords and file "
+                  "transfers, from later quantum decryption.",
+    "ssh_mlkem": "The NIST-standardised hybrid, mlkem768x25519-sha256, default in OpenSSH 10. Preferred "
+                 "where compliance requires FIPS-approved algorithms.",
+    "ssh_pq_hostkey": "Identifies the server with a host key a quantum computer cannot forge. No such key "
+                      "type is standardised for SSH yet, so its absence is normal today.",
+    "ike_addke": "Adds an ML-KEM exchange on top of the classical Diffie-Hellman when the tunnel is set up "
+                 "(RFC 9370). The tunnel keys depend on both, so recorded VPN traffic stays safe from a "
+                 "future quantum computer.",
+    "ike_intermediate": "An extra IKEv2 message exchange (RFC 9242) that carries post-quantum public keys, "
+                        "which are too large for the first packet. A prerequisite for ML-KEM in IKEv2.",
+    "ike_ppk": "Mixes a pre-shared secret into the tunnel keys (RFC 8784). Even with classical "
+               "Diffie-Hellman, an attacker without that secret cannot derive the keys, quantum computer or "
+               "not. Only protects peers that are actually configured with one.",
+}
+
+
+def _feature(key, name, status, detail):
+    return {"id": key, "name": name, "status": status, "detail": detail, "what": WHAT[key]}
+
+
+def tls_features(result, assessment):
+    protocols = {p["id"]: p["supported"] for p in result.get("protocols", [])}
+    tls13 = result.get("tls13") or {}
+    tls12 = result.get("tls12") or {}
+    groups = [g for g in tls13.get("groups", []) if g["supported"]]
+    pq = [g["name"] for g in groups if g["kind"] in ("pq-hybrid", "pq")]
+    hybrids = [g["name"] for g in groups if g["kind"] == "pq-hybrid"]
+    default_pq = tls13.get("selected_pq_first_kind") in ("pq-hybrid", "pq")
+    suites13, suites12 = tls13.get("ciphers", []), tls12.get("ciphers", [])
+    suites = suites13 + suites12
+    out = [
+        _feature("pq_kex", "Post-quantum key exchange (ML-KEM)", YES if pq else NO,
+                 ", ".join(pq) if pq else "No ML-KEM group accepted."),
+        _feature("hybrid", "Hybrid key exchange", YES if hybrids else NO,
+                 ", ".join(hybrids) if hybrids else ("Only pure ML-KEM is offered." if pq else "Not available.")),
+        _feature("pq_default", "Post-quantum by default",
+                 YES if default_pq and tls13.get("pq_enforced") else PARTIAL if default_pq else NO,
+                 ("Chosen even when the client ranks classical groups first." if tls13.get("pq_enforced")
+                  else "Chosen when the client lists it first, as browsers do.") if default_pq
+                 else ("Supported, but the server chose %s." % tls13.get("selected_pq_first") if pq
+                       else "Not available.")),
+        _feature("tls13", "TLS 1.3", YES if protocols.get("TLS 1.3") else NO,
+                 "Enabled." if protocols.get("TLS 1.3") else "Not enabled; ML-KEM cannot be negotiated."),
+    ]
+    no_fs = [c["name"] for c in suites12 if not c["forward_secrecy"]]
+    has_fs = bool(suites13) or any(c["forward_secrecy"] for c in suites12)
+    out.append(_feature("forward_secrecy", "Forward secrecy",
+                        (PARTIAL if no_fs else YES) if has_fs else NO,
+                        "%d cipher suite(s) without it are still accepted." % len(no_fs) if no_fs and has_fs
+                        else "Every accepted cipher suite provides it." if has_fs else "Not available."))
+    auth = assessment["authentication"]
+    chain = [c for c in (result.get("certificate") or {}).get("chain", []) if "error" not in c]
+    leaf = chain[0] if chain else None
+    out.append(_feature("pq_auth", "Post-quantum certificate (ML-DSA / SLH-DSA)",
+                        {"pq": YES, "partial": PARTIAL, "classical": NO}.get(auth, UNKNOWN),
+                        "%s key, signed with %s." % (leaf["key_type"], leaf["signature_algorithm"]) if leaf
+                        else "Certificate could not be read."))
+    strong = [c for c in suites if c["key_bits"] >= 256]
+    out.append(_feature("sym256", "256-bit symmetric encryption",
+                        (YES if len(strong) == len(suites) else PARTIAL) if strong else NO,
+                        "All accepted ciphers use 256-bit keys." if strong and len(strong) == len(suites)
+                        else "Available; 128-bit ciphers are accepted too." if strong else "Not available."))
+    sha384 = [c["name"] for c in suites if c["name"].endswith("SHA384")]
+    out.append(_feature("hash384", "SHA-384 handshake hashing", YES if sha384 else NO,
+                        "Available (%s)." % sha384[0] if sha384 else "Only SHA-256 based suites."))
+    return out
+
+
+def ssh_features(result, assessment):
+    ssh = result["ssh"]
+    kex = ssh.get("kex", [])
+    pq = [k["name"] for k in kex if k["kind"] in ("pq-hybrid", "pq")]
+    mlkem = [k["name"] for k in kex if "mlkem" in k["name"]]
+    pq_keys = [k["name"] for k in ssh.get("host_keys", []) if k["kind"] == "pq"]
+    ciphers = ssh.get("ciphers", [])
+    strong = [c for c in ciphers if c["key_bits"] >= 256]
+    return [
+        _feature("ssh_pq_kex", "Post-quantum hybrid key exchange", YES if pq else NO,
+                 ", ".join(pq) if pq else "Only classical methods are offered."),
+        _feature("ssh_mlkem", "ML-KEM hybrid (FIPS 203)", YES if mlkem else NO,
+                 ", ".join(mlkem) if mlkem else ("Only the earlier NTRU Prime hybrid." if pq else "Not available.")),
+        _feature("ssh_pq_hostkey", "Post-quantum host key", YES if pq_keys else NO,
+                 ", ".join(pq_keys) if pq_keys else "Classical host keys only."),
+        _feature("sym256", "256-bit symmetric encryption",
+                 (YES if len(strong) == len(ciphers) else PARTIAL) if strong else NO,
+                 "All offered ciphers use 256-bit keys." if strong and len(strong) == len(ciphers)
+                 else "Available; shorter keys are offered too." if strong else "Not available."),
+    ]
+
+
+def ike_features(result, assessment):
+    ike = result["ike"]
+    negotiated = ike.get("negotiated") or {}
+    mlkem = [m["name"] for m in ike.get("mlkem", []) if m["supported"]]
+    bits = negotiated.get("encryption_bits")
+    return [
+        _feature("ike_addke", "ML-KEM additional key exchange",
+                 (YES if negotiated.get("additional_key_exchange") else PARTIAL) if mlkem else NO,
+                 (", ".join(mlkem) + ("." if negotiated.get("additional_key_exchange")
+                                      else "; accepted, but not chosen when a classical-only option is offered."))
+                 if mlkem else "Not accepted."),
+        _feature("ike_intermediate", "Intermediate exchange", YES if ike.get("intermediate") else NO,
+                 "Announced by the gateway." if ike.get("intermediate") else "Not announced."),
+        _feature("ike_ppk", "Post-quantum preshared keys (PPK)", YES if ike.get("ppk") else NO,
+                 "Supported; whether peers use one is not visible from outside." if ike.get("ppk")
+                 else "Not announced."),
+        _feature("sym256", "256-bit symmetric encryption",
+                 UNKNOWN if not negotiated.get("encryption") else YES if bits and bits >= 256 else NO,
+                 "Negotiated %s." % negotiated["encryption"] if negotiated.get("encryption") else "Nothing negotiated."),
+    ]

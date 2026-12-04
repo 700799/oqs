@@ -268,6 +268,8 @@ class SSHTests(unittest.TestCase):
         self.assertTrue(r["ssh"]["strict_kex"])
         a = r["assessment"]
         self.assertEqual((a["grade"], a["key_exchange"], a["default_group"]), ("A", "pq", "mlkem768x25519-sha256"))
+        self.assertEqual({f["id"]: f["status"] for f in a["features"]},
+                         {"ssh_pq_kex": "yes", "ssh_mlkem": "yes", "ssh_pq_hostkey": "no", "sym256": "yes"})
 
     def test_classical_and_weak(self):
         r = FakeSSH("SSH-2.0-dropbear_2019", kex=["curve25519-sha256", "ecdh-sha2-nistp256"]).scan()
@@ -401,6 +403,8 @@ class IKETests(unittest.TestCase):
         self.assertEqual(ike["vendor_ids"], ["strongSwan"])
         a = r["assessment"]
         self.assertEqual((a["grade"], a["key_exchange"], a["default_group"]), ("A", "pq", "curve25519 + ml-kem-768"))
+        self.assertEqual({f["id"]: f["status"] for f in a["features"]},
+                         {"ike_addke": "yes", "ike_intermediate": "yes", "ike_ppk": "yes", "sym256": "yes"})
 
     def test_classical_gateway(self):
         r = FakeIKE(groups=(19, 14)).scan()
@@ -453,6 +457,8 @@ class WebApiTests(unittest.TestCase):
 
     def post(self, target, work=None, headers=None, ip="198.51.100.1", **extra):
         challenge, nonce = work or self.solve()
+        extra.setdefault("captcha_id", self.api.captcha.sign(self.api._secret, "ACDEF"))
+        extra.setdefault("captcha", "ac def")       # case and spaces are forgiven
         body = json.dumps(dict(target=target, challenge=challenge, nonce=nonce, **extra)).encode()
         return self.api.handle("POST", self.HEADERS if headers is None else headers, body, ip, scanner=self.fake_scan)
 
@@ -476,6 +482,26 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("expired", self.api.check_work(old, "0", 0))
         self.assertEqual(self.scanned, ["a.example.com"])
 
+    def test_captcha(self):
+        info = self.api.handle("GET", {}, b"", "198.51.100.1")[1]
+        self.assertTrue(info["captcha_image"].startswith("data:image/png;base64,iVBOR"))
+        self.assertTrue(info["captcha_id"])
+        self.assertNotIn("answer", json.dumps(info).lower())
+        status, out = self.post("a.example.com", captcha="WRONG")
+        self.assertEqual((status, out.get("captcha_failed")), (403, True))
+        self.assertEqual(self.post("a.example.com", captcha_id="")[0], 403)
+        stale = self.api.captcha.sign(self.api._secret, "ACDEF", now=time.time() - 5000)
+        self.assertEqual(self.post("a.example.com", captcha_id=stale)[0], 403)
+        forged = self.api.captcha.sign(b"someone-else", "ACDEF")
+        self.assertEqual(self.post("a.example.com", captcha_id=forged)[0], 403)
+        self.assertEqual(self.scanned, [])
+        self.assertEqual(self.post("a.example.com", ip="198.51.100.2")[0], 200)
+        # every image decodes to a valid PNG of the advertised size, for every character
+        png = self.api.captcha.render(self.api.captcha.ALPHABET[:5])
+        self.assertEqual(struct.unpack("!II", png[16:24]), (self.api.captcha.WIDTH, self.api.captcha.HEIGHT))
+        for start in range(0, len(self.api.captcha.ALPHABET), 5):
+            self.api.captcha.render(self.api.captcha.ALPHABET[start:start + 5])
+
     def test_policy(self):
         for bad, status in (("ssh://host.example.com", 400), ("example.com:22", 400), ("not a host", 400),
                             ("gopher://x.example", 400)):
@@ -485,7 +511,8 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(self.scanned, [])
         # private targets: the real scanner refuses, and the API reports it
         work = self.solve()
-        body = json.dumps({"target": "localhost", "challenge": work[0], "nonce": work[1]}).encode()
+        body = json.dumps({"target": "localhost", "challenge": work[0], "nonce": work[1], "captcha": "ACDEF",
+                           "captcha_id": self.api.captcha.sign(self.api._secret, "ACDEF")}).encode()
         self.assertEqual(self.api.handle("POST", self.HEADERS, body, "198.51.100.7")[0], 400)
 
     def test_rate_limit(self):
@@ -513,6 +540,21 @@ class GradingTests(unittest.TestCase):
         self.assertEqual(self.grade(protocols=("SSL 3.0", "TLS 1.2", "TLS 1.3"), **pq), "F")
         self.assertEqual(self.grade(protocols=("TLS 1.0",)), "F")
         self.assertEqual(self.grade(suites12=(0x0002,), **pq), "F")                      # NULL cipher
+
+    def test_feature_checklist(self):
+        def status(result):
+            a = assess.assess(result)
+            self.assertTrue(all(len(f["what"]) > 60 and f["detail"] for f in a["features"]))
+            return {f["id"]: f["status"] for f in a["features"]}
+        pq = status(fake_result(groups=(0x11EC, 0x001D), default=0x11EC))
+        self.assertEqual((pq["pq_kex"], pq["hybrid"], pq["pq_default"], pq["tls13"], pq["pq_auth"]),
+                         ("yes", "yes", "partial", "yes", "no"))
+        self.assertEqual((pq["forward_secrecy"], pq["sym256"], pq["hash384"]), ("yes", "yes", "yes"))
+        full = status(fake_result(groups=(0x0201,), default=0x0201, pq_cert=True))
+        self.assertEqual((full["pq_kex"], full["hybrid"], full["pq_auth"]), ("yes", "no", "yes"))
+        old = status(fake_result(protocols=("TLS 1.2",), suites12=(0xC02F, 0x002F)))
+        self.assertEqual((old["pq_kex"], old["tls13"], old["forward_secrecy"], old["sym256"]),
+                         ("no", "no", "partial", "no"))
 
     def test_verdicts(self):
         a = assess.assess(fake_result(groups=(0x11EC, 0x001D), default=0x11EC))
