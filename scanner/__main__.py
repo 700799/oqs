@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 from . import __version__
 from . import scan as scan_module
-from .scan import ALLOWED_PORTS, denied, parse_target, scan, target_key
+from .scan import denied, family, parse_target, port_allowed, scan, target_key
 
 
 def _split(text):
@@ -55,18 +55,23 @@ def _normalise(raw_targets, policy=None):
     seen, out = set(), []
     for raw in raw_targets:
         try:
-            host, port = parse_target(raw)
+            proto, host, port = parse_target(raw)
         except ValueError as exc:
             print("skipping %s" % exc, file=sys.stderr)
             continue
+        key = target_key(proto, host, port)
         if policy:
             if denied(host, policy["denylist"]):
-                print("refused %s: on the deny list" % host, file=sys.stderr)
+                print("refused %s: on the deny list" % key, file=sys.stderr)
                 continue
-            if not policy["any_port"] and port not in ALLOWED_PORTS:
-                print("refused %s:%d: not a recognised TLS port (see --any-port)" % (host, port), file=sys.stderr)
+            if family(proto) not in policy["protocols"]:
+                print("refused %s: %s scanning is not enabled (see --protocols)" % (key, family(proto)),
+                      file=sys.stderr)
                 continue
-        key = target_key(host, port)
+            if not policy["any_port"] and not port_allowed(proto, port):
+                print("refused %s: port %d is not a standard %s port (see --any-port)" % (key, port, proto),
+                      file=sys.stderr)
+                continue
         if key not in seen:
             seen.add(key)
             out.append(key)
@@ -75,16 +80,19 @@ def _normalise(raw_targets, policy=None):
 
 def _line(result):
     if result["status"] != "ok":
-        return "%-32s ERROR  %s" % (result["target"], result["error"])
+        return "%-34s ERROR  %s" % (result["target"], result["error"])
     a = result["assessment"]
-    protos = "/".join(p["id"].split(" ")[1] for p in result["protocols"] if p["supported"])
-    return "%-32s %-2s  %-26s kex=%-20s tls=%s" % (
-        result["target"], a["grade"], a["verdict"], a["default_group"] or "-", protos)
+    extra = ""
+    if "protocols" in result:
+        extra = "tls=" + "/".join(p["id"].split(" ")[1] for p in result["protocols"] if p["supported"])
+    return "%-34s %-2s  %-28s kex=%-24s %s" % (
+        result["target"], a["grade"], a["verdict"], a["default_group"] or "-", extra)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="pq-scan", description="Post-quantum TLS readiness scanner")
-    parser.add_argument("targets", nargs="*", help="host, host:port or URL (also comma/space separated)")
+    parser.add_argument("targets", nargs="*",
+                        help="host, host:port, or URL such as ssh://host, ike://host, smtp://host:587")
     parser.add_argument("-f", "--targets-file", help="file with one target per line (# comments allowed)")
     parser.add_argument("-o", "--output", help="write JSON report here (default: stdout summary only)")
     parser.add_argument("--previous", help="path or URL of an earlier report; its hosts are rescanned and kept")
@@ -101,6 +109,9 @@ def main(argv=None):
                         help="at most this many command-line targets per run (0 = unlimited)")
     parser.add_argument("--cooldown", type=int, default=0,
                         help="do not rescan a command-line target scanned less than this many minutes ago")
+    parser.add_argument("--protocols", default="tls,starttls",
+                        help="protocol families that may be scanned: tls, starttls, ssh, ike "
+                             "(default: tls,starttls)")
     parser.add_argument("--denylist", help="file of hosts never to scan (subdomains included)")
     parser.add_argument("--any-port", action="store_true", help="allow ports outside the usual TLS set")
     parser.add_argument("--allow-private", action="store_true",
@@ -112,8 +123,12 @@ def main(argv=None):
 
     denylist = []
     if args.denylist and os.path.exists(args.denylist):
-        denylist = [parse_target(t)[0] for t in _read_targets_file(args.denylist)]
-    policy = {"denylist": denylist, "any_port": args.any_port}
+        denylist = [parse_target(t).host for t in _read_targets_file(args.denylist)]
+    protocols = set(_split(args.protocols.lower()))
+    unknown = protocols - {"tls", "starttls", "ssh", "ike"}
+    if unknown:
+        parser.error("unknown protocol(s): %s" % ", ".join(sorted(unknown)))
+    policy = {"denylist": denylist, "any_port": args.any_port, "protocols": protocols}
     if re.match(r"^https://[\w./~-]+$", args.contact or ""):
         scan_module.USER_AGENT = "pq-scan/%s (TLS configuration check; +%s)" % (__version__, args.contact)
 

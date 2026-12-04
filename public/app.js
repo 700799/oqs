@@ -85,6 +85,8 @@
         h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
     });
     body.appendChild(ul);
+    if (r.ssh) return sshDetails(r, body);
+    if (r.ike) return ikeDetails(r, body);
 
     body.appendChild(h("h3", { text: "Protocol versions" }));
     body.appendChild(table(["Version", "Accepted", "Server response"], r.protocols.map(function (p) {
@@ -149,6 +151,8 @@
     body.appendChild(h("h3", { text: "Serving stack" }));
     var http = r.http || {}, conn = r.connection || {};
     body.appendChild(kv([
+      ["Service", r.service], ["Greeting", r.banner]]));
+    body.appendChild(kv([
       ["Identified as", (http.stack || []).join(", ")],
       ["Server header", http.server], ["X-Powered-By", http.powered_by], ["Via", http.via],
       ["HTTP status", http.status], ["ALPN", conn.alpn],
@@ -161,16 +165,88 @@
     return body;
   }
 
+  function footKv(r) {
+    return kv([
+      ["IP address scanned", r.address + (r.addresses && r.addresses.length > 1 ? " (of " + r.addresses.length + ")" : "")],
+      ["Scanned", fmtDate(r.scanned_at) + " in " + r.duration_s + " s"]
+    ]);
+  }
+  function weakTag(text) { return text ? tag(text, "warn") : ""; }
+
+  function sshDetails(r, body) {
+    var s = r.ssh;
+    body.appendChild(h("h3", { text: "Server" }));
+    body.appendChild(kv([["Software", s.software], ["Banner", s.banner], ["Protocol", "SSH " + s.protocol_version],
+      ["Chosen by a current OpenSSH client", s.modern_client_kex],
+      ["Strict key exchange (Terrapin fix)", s.kex ? (s.strict_kex ? "Yes" : "No") : null]]));
+    if (!s.kex) return body;
+    body.appendChild(h("h3", { text: "Key exchange methods (server order)" }));
+    body.appendChild(table(["Method", "Type", "Notes", ""], s.kex.map(function (k) {
+      return [{ mono: k.name }, tag(KIND_LABEL[k.kind], KIND_CLASS[k.kind]), k.note, weakTag(k.weak)];
+    })));
+    body.appendChild(h("h3", { text: "Host key algorithms" }));
+    body.appendChild(table(["Algorithm", "Type", ""], s.host_keys.map(function (k) {
+      return [{ mono: k.name }, tag(k.kind === "pq" ? "post-quantum" : "classical", k.kind === "pq" ? "good" : ""), weakTag(k.weak)];
+    })));
+    body.appendChild(h("h3", { text: "Ciphers" }));
+    body.appendChild(table(["Cipher", "Key", "vs. Grover", ""], s.ciphers.map(function (c) {
+      return [{ mono: c.name }, c.key_bits ? c.key_bits + "-bit" : "", c.key_bits ? "~" + c.quantum_bits + "-bit" : "", weakTag(c.weak)];
+    })));
+    body.appendChild(h("h3", { text: "MACs" }));
+    var pills = h("div", { class: "pills" });
+    s.macs.forEach(function (m) { pills.appendChild(tag(m.name + (m.weak ? " (" + m.weak + ")" : ""), m.weak ? "warn" : "")); });
+    body.appendChild(pills);
+    body.appendChild(h("h3", { text: "Scan" }));
+    body.appendChild(footKv(r));
+    return body;
+  }
+
+  function ikeDetails(r, body) {
+    var k = r.ike, n = k.negotiated || {};
+    body.appendChild(h("h3", { text: "Negotiated with a free choice" }));
+    if (k.negotiated) {
+      body.appendChild(kv([["Key exchange", n.group], ["Additional key exchange", n.additional_key_exchange || "none"],
+        ["Encryption", n.encryption], ["PRF", n.prf], ["Integrity", n.integrity]]));
+    } else {
+      body.appendChild(h("p", { class: "muted", text: "The gateway did not accept the general proposal" + (k.rejection ? " (" + k.rejection + ")." : ".") }));
+    }
+    if (k.mlkem.length) {
+      body.appendChild(h("h3", { text: "Post-quantum additional key exchange (RFC 9370)" }));
+      body.appendChild(table(["Method", "Accepted"], k.mlkem.map(function (m) {
+        return [{ mono: m.name }, h("span", { class: m.supported ? "yes" : "no", text: m.supported ? "Yes" : "No" })];
+      })));
+    }
+    if (k.groups.length) {
+      body.appendChild(h("h3", { text: "Classical key exchange groups" }));
+      body.appendChild(table(["Group", "Accepted", ""], k.groups.map(function (g) {
+        return [{ mono: g.name }, h("span", { class: g.supported ? "yes" : "no", text: g.supported ? "Yes" : "No" }),
+          g.supported && g.weak ? tag("weak", "warn") : ""];
+      })));
+    }
+    body.appendChild(h("h3", { text: "Gateway" }));
+    var yn = function (v) { return v ? "Yes" : "No"; };
+    body.appendChild(kv([["Protocol", k.ike_version], ["Vendor IDs", k.vendor_ids.join(", ")],
+      ["Post-quantum preshared keys (RFC 8784)", yn(k.ppk)], ["Intermediate exchange (RFC 9242)", yn(k.intermediate)],
+      ["Fragmentation", yn(k.fragmentation)], ["Accepts 3DES", yn(k.accepts_3des)],
+      ["Requests a certificate", yn(k.cert_auth_requested)], ["Signature hashes", k.signature_hashes.join(", ")],
+      ["UDP port", r.port], ["Packets sent", k.packets]]));
+    body.appendChild(footKv(r));
+    return body;
+  }
+
   function card(r) {
     var ok = r.status === "ok";
     var a = r.assessment || {};
     var tags = h("div", { class: "tags" });
     if (ok) {
       var pq = a.key_exchange === "pq";
-      tags.appendChild(tag(a.default_group || "no TLS 1.3", pq ? "good" : (a.key_exchange === "pq-draft" ? "warn" : "bad")));
-      r.protocols.forEach(function (p) {
+      tags.appendChild(tag(a.default_group || (r.protocols ? "no TLS 1.3" : "no key exchange"), pq ? "good" : (a.key_exchange === "pq-draft" ? "warn" : "bad")));
+      (r.protocols || []).forEach(function (p) {
         if (p.supported) tags.appendChild(tag(p.id, /1\.[23]/.test(p.id) ? "" : "warn"));
       });
+      if (r.ssh) tags.appendChild(tag(r.ssh.software || "SSH", "info"));
+      if (r.ike) tags.appendChild(tag(r.ike.ike_version, "info"));
+      if (r.protocol === "starttls") tags.appendChild(tag(r.service, "info"));
       var leaf = r.certificate && r.certificate.chain && r.certificate.chain[0];
       if (leaf && !leaf.error) tags.appendChild(tag(leaf.key_type + (leaf.key_bits ? " " + leaf.key_bits : ""), leaf.key_post_quantum ? "good" : ""));
       ((r.http && r.http.stack) || []).slice(0, 1).forEach(function (s) { tags.appendChild(tag(s, "info")); });
@@ -193,7 +269,7 @@
     if (!r._hay) {
       var a = r.assessment || {}, http = r.http || {};
       var groups = r.tls13 ? r.tls13.groups.filter(function (g) { return g.supported; }).map(function (g) { return g.name; }) : [];
-      r._hay = [r.target, a.grade, { pq: "post-quantum pq", classical: "classical", error: "error" }[category(r)], a.verdict, a.default_group, http.server, (http.stack || []).join(" "), groups.join(" "),
+      r._hay = [r.target, r.service, r.ssh && r.ssh.software, a.grade, { pq: "post-quantum pq", classical: "classical", error: "error" }[category(r)], a.verdict, a.default_group, http.server, (http.stack || []).join(" "), groups.join(" "),
         (r.protocols || []).filter(function (p) { return p.supported; }).map(function (p) { return p.id; }).join(" "), r.error]
         .join(" ").toLowerCase();
     }
@@ -246,15 +322,23 @@
     }
   }
 
-  // Mirrors scanner.scan.parse_target: scheme and path are dropped, host[:port] kept.
+  // Mirrors scanner.scan.parse_target and target_key.
+  var SCHEMES = { https: ["tls", 443], http: ["tls", 443], tls: ["tls", 443], ssl: ["tls", 443],
+    smtps: ["tls", 465], imaps: ["tls", 993], pop3s: ["tls", 995], ldaps: ["tls", 636], ftps: ["tls", 990],
+    ssh: ["ssh", 22], sftp: ["ssh", 22], ike: ["ike", 500], ikev2: ["ike", 500], ipsec: ["ike", 500],
+    smtp: ["smtp", 25], submission: ["smtp", 587], imap: ["imap", 143], pop3: ["pop3", 110], ftp: ["ftp", 21], ldap: ["ldap", 389] };
+  var DEFAULT_PORT = { tls: 443, ssh: 22, ike: 500, smtp: 25, imap: 143, pop3: 110, ftp: 21, ldap: 389 };
   function parseTarget(text) {
-    var m = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^\/:?#\s]+)(?::(\d{1,5}))?(?:[\/?#].*)?$/i.exec(text.trim());
+    var m = /^(?:([a-z][a-z0-9+.-]*):\/\/)?([^\/:?#\s]+)(?::(\d{1,5}))?(?:[\/?#].*)?$/i.exec(text.trim());
     if (!m) return null;
-    var host = m[1].toLowerCase().replace(/\.$/, "");
+    var scheme = SCHEMES[(m[1] || "tls").toLowerCase()];
+    if (!scheme) return null;
+    var host = m[2].toLowerCase().replace(/\.$/, "");
     if (!/^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(host)) return null;
-    var port = m[2] ? Number(m[2]) : 443;
+    var port = m[3] ? Number(m[3]) : scheme[1];
     if (port < 1 || port > 65535) return null;
-    return port === 443 ? host : host + ":" + port;
+    var name = port === DEFAULT_PORT[scheme[0]] ? host : host + ":" + port;
+    return scheme[0] === "tls" ? name : scheme[0] + "://" + name;
   }
 
   function onScan(ev) {
@@ -265,7 +349,7 @@
     var target = parseTarget($("scan-input").value);
     if (!target) {
       help.className = "help err";
-      help.textContent = "Enter a public host name such as example.com or example.com:8443 (standard TLS ports only).";
+      help.textContent = "Enter a public host such as example.com, example.com:8443, ssh://host, ike://vpn-host or smtp://mail-host:587.";
       return;
     }
     var existing = state.report && state.report.results.some(function (r) { return r.target === target; });

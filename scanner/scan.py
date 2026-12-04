@@ -4,11 +4,13 @@ import ipaddress
 import re
 import socket
 import ssl
+import struct
 import time
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-from . import assess, certinfo, registry
+from . import assess, certinfo, ikeprobe, registry, sshprobe, starttls
 from .tlsprobe import build_client_hello, probe
 
 ALL_GROUPS = list(registry.GROUPS)
@@ -21,17 +23,44 @@ LEGACY_VERSIONS = [0x0300, 0x0301, 0x0302, 0x0303]
 # Sent with the one HTTP request so a site operator can see what this is.
 USER_AGENT = "pq-scan/1.0 (TLS configuration check)"
 
-_TARGET_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$", re.I)
+_TARGET_RE = re.compile(r"^(?:([a-z][a-z0-9+.-]*)://)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$", re.I)
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$", re.I)
+
+Target = namedtuple("Target", "proto host port")
+
+# URL scheme -> (protocol, default port). No scheme means TLS on 443.
+SCHEMES = {
+    "https": ("tls", 443), "http": ("tls", 443), "tls": ("tls", 443), "ssl": ("tls", 443),
+    "smtps": ("tls", 465), "imaps": ("tls", 993), "pop3s": ("tls", 995), "ldaps": ("tls", 636),
+    "ftps": ("tls", 990),
+    "ssh": ("ssh", 22), "sftp": ("ssh", 22),
+    "ike": ("ike", 500), "ikev2": ("ike", 500), "ipsec": ("ike", 500),
+    "submission": ("smtp", 587),
+}
+SCHEMES.update({name: (name, spec[0]) for name, spec in starttls.PROTOCOLS.items()})
+DEFAULT_PORTS = {"tls": 443, "ssh": 22, "ike": 500}
+DEFAULT_PORTS.update({name: spec[0] for name, spec in starttls.PROTOCOLS.items()})
+SERVICE_LABELS = {"tls": "TLS", "ssh": "SSH", "ike": "IKEv2 / IPsec"}
+SERVICE_LABELS.update({name: spec[2] for name, spec in starttls.PROTOCOLS.items()})
+
+
+def family(proto):
+    """Protocol family used for the --protocols switch."""
+    return "starttls" if proto in starttls.PROTOCOLS else proto
 
 
 def parse_target(text):
-    """'https://Example.com:8443/path' -> ('example.com', 8443). Raises ValueError."""
+    """'https://Example.com:8443/path' -> Target('tls', 'example.com', 8443);
+    'ssh://host' -> Target('ssh', 'host', 22). Raises ValueError."""
     match = _TARGET_RE.match(text.strip())
     if not match:
         raise ValueError("not a host name: %r" % text)
-    host = match.group(1).strip("[]").lower().rstrip(".")
-    port = int(match.group(2) or 443)
+    scheme = (match.group(1) or "tls").lower()
+    if scheme not in SCHEMES:
+        raise ValueError("unsupported scheme %r in %r" % (scheme, text))
+    proto, default_port = SCHEMES[scheme]
+    host = match.group(2).strip("[]").lower().rstrip(".")
+    port = int(match.group(3) or default_port)
     if not 0 < port < 65536:
         raise ValueError("bad port in %r" % text)
     try:
@@ -40,7 +69,7 @@ def parse_target(text):
         raise ValueError("not a host name: %r" % text)
     if ":" not in host and not _HOST_RE.match(host):
         raise ValueError("not a host name: %r" % text)
-    return host, port
+    return Target(proto, host, port)
 
 
 # Ports where TLS services normally live. Anything else needs --any-port, so the
@@ -64,13 +93,24 @@ def is_public_address(addr):
     return ip.is_global and not ip.is_multicast
 
 
+PROTOCOL_PORTS = {"tls": ALLOWED_PORTS, "ssh": frozenset([22, 2222]), "ike": frozenset([500, 4500])}
+PROTOCOL_PORTS.update({name: frozenset(spec[1]) for name, spec in starttls.PROTOCOLS.items()})
+
+
+def port_allowed(proto, port):
+    return port in PROTOCOL_PORTS[proto]
+
+
 def denied(host, denylist):
     """Deny-list entries match the host itself and every subdomain."""
     return any(host == entry or host.endswith("." + entry) for entry in denylist)
 
 
-def target_key(host, port):
-    return host if port == 443 else "%s:%d" % (host, port)
+def target_key(proto, host, port):
+    name = "[%s]" % host if ":" in host else host
+    if port != DEFAULT_PORTS[proto]:
+        name += ":%d" % port
+    return name if proto == "tls" else "%s://%s" % (proto, name)
 
 
 def _resolve(host, port):
@@ -100,20 +140,31 @@ def _why(res):
 
 
 class Scanner:
-    def __init__(self, host, port=443, timeout=8.0, workers=4, allow_private=False):
-        self.host, self.port, self.timeout, self.workers = host, port, timeout, workers
+    def __init__(self, host, port=None, timeout=8.0, workers=4, allow_private=False, proto="tls"):
+        self.proto = proto
+        self.port = port or DEFAULT_PORTS[proto]
+        self.host, self.timeout = host, timeout
+        # Mail servers throttle bursts of connections; go easier on them.
+        self.workers = 2 if proto in starttls.PROTOCOLS else workers
         self.allow_private = allow_private
         self.address = None
+        self.banner = None
+
+    def _prelude(self, sock):
+        """STARTTLS-style upgrade before the TLS bytes, when the protocol needs one."""
+        if self.proto in starttls.PROTOCOLS:
+            self.banner = starttls.upgrade(sock, self.proto) or self.banner
 
     # -- low level ---------------------------------------------------------
     def _probe13(self, groups, suites=None):
         hello = build_client_hello(self.host, 0x0303, suites or TLS13_SUITES, groups=groups, tls13=True)
-        return probe(self.address, self.port, self.host, hello, self.timeout)
+        return probe(self.address, self.port, self.host, hello, self.timeout, prelude=self._prelude)
 
     def _probe_legacy(self, version, suites, groups=None, full=False):
         hello = build_client_hello(self.host, version, suites, groups=groups or CLASSICAL_GROUPS[:5],
                                    extensions=version != 0x0300)
-        return probe(self.address, self.port, self.host, hello, self.timeout, full_flight=full)
+        return probe(self.address, self.port, self.host, hello, self.timeout, full_flight=full,
+                     prelude=self._prelude)
 
     # -- probes ------------------------------------------------------------
     def protocols(self):
@@ -205,6 +256,7 @@ class Scanner:
         context.set_alpn_protocols(alpn)
         sock = socket.create_connection((self.address, self.port), timeout=self.timeout)
         try:
+            self._prelude(sock)
             return context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
@@ -224,7 +276,7 @@ class Scanner:
         except ssl.SSLCertVerificationError as exc:
             cert["trusted"] = False
             cert["trust_error"] = exc.verify_message or str(exc)
-        except (OSError, ssl.SSLError) as exc:
+        except (OSError, ssl.SSLError, starttls.StartTLSError) as exc:
             conn["error"] = str(exc)
         if not ders:
             ctx = ssl.create_default_context()
@@ -240,7 +292,7 @@ class Scanner:
                     ders = self._chain(tls)
                     self._describe_conn(tls, conn)
                     conn.pop("error", None)
-            except (OSError, ssl.SSLError) as exc:
+            except (OSError, ssl.SSLError, starttls.StartTLSError) as exc:
                 conn.setdefault("error", str(exc))
         return conn, cert, ders
 
@@ -306,7 +358,9 @@ class Scanner:
     def run(self):
         started = time.time()
         result = {
-            "target": target_key(self.host, self.port), "host": self.host, "port": self.port,
+            "target": target_key(self.proto, self.host, self.port), "host": self.host, "port": self.port,
+            "protocol": family(self.proto),
+            "service": SERVICE_LABELS[self.proto],
             "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "status": "error", "error": None,
         }
@@ -324,11 +378,15 @@ class Scanner:
                 result["refused"] = True
                 return result
         result["addresses"] = addrs
+        if self.proto == "ike":
+            return self._run_ike(result, addrs[0], started)
         self.address, err = _pick_address(addrs, self.port, self.timeout)
         if not self.address:
             result["error"] = "TCP connection to port %d failed: %s" % (self.port, err)
             return result
         result["address"] = self.address
+        if self.proto == "ssh":
+            return self._run_ssh(result, started)
 
         result["protocols"], raw = self.protocols()
         if not any(raw.values()):
@@ -350,8 +408,33 @@ class Scanner:
         cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
         result["connection"] = conn
         result["certificate"] = cert
-        result["http"] = self.http()
+        result["http"] = self.http() if self.proto == "tls" else None
+        result["banner"] = self.banner
         result["assessment"] = assess.assess(result)
+        result["duration_s"] = round(time.time() - started, 1)
+        return result
+
+
+    def _run_ssh(self, result, started):
+        try:
+            result["ssh"] = sshprobe.probe(self.address, self.port, self.timeout)
+        except (OSError, EOFError, ValueError, struct.error) as exc:
+            result["error"] = "SSH probe failed: %s" % (exc or type(exc).__name__)
+            return result
+        result["status"] = "ok"
+        result["assessment"] = assess.assess_ssh(result)
+        result["duration_s"] = round(time.time() - started, 1)
+        return result
+
+    def _run_ike(self, result, address, started):
+        result["address"] = self.address = address
+        try:
+            result["ike"] = ikeprobe.probe(address, self.port, min(self.timeout, 3.0))
+        except (OSError, ValueError) as exc:
+            result["error"] = str(exc) or type(exc).__name__
+            return result
+        result["status"] = "ok"
+        result["assessment"] = assess.assess_ike(result)
         result["duration_s"] = round(time.time() - started, 1)
         return result
 
@@ -399,10 +482,11 @@ def fingerprint_stack(headers):
 
 
 def scan(target, timeout=8.0, allow_private=False):
-    host, port = parse_target(target)
+    proto, host, port = parse_target(target)
     try:
-        return Scanner(host, port, timeout=timeout, allow_private=allow_private).run()
+        return Scanner(host, port, timeout=timeout, allow_private=allow_private, proto=proto).run()
     except Exception as exc:  # never let one host abort a batch
-        return {"target": target_key(host, port), "host": host, "port": port, "status": "error",
+        return {"target": target_key(proto, host, port), "host": host, "port": port, "status": "error",
+                "protocol": family(proto), "service": SERVICE_LABELS[proto],
                 "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "error": "scanner error: %s: %s" % (type(exc).__name__, exc)}

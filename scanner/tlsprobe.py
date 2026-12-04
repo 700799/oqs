@@ -19,6 +19,7 @@ import socket
 import struct
 
 from . import registry
+from .starttls import StartTLSError
 
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 
@@ -228,18 +229,23 @@ def read_server_flight(sock, full_flight=False):
     return res
 
 
-def probe(address, port, host, hello, timeout=8.0, full_flight=False, retries=1):
+def probe(address, port, host, hello, timeout=8.0, full_flight=False, retries=1, prelude=None):
     """Open a TCP connection to `address`, send `hello`, parse the reply."""
     res = None
     for _ in range(retries + 1):
         try:
             with socket.create_connection((address, port), timeout=timeout) as sock:
                 sock.settimeout(timeout)
+                if prelude:
+                    prelude(sock)
                 sock.sendall(hello)
                 res = read_server_flight(sock, full_flight=full_flight)
         except socket.timeout:
             res = ProbeResult()
             res.error = "timeout"
+        except StartTLSError as exc:
+            res = ProbeResult()
+            res.error = str(exc)
         except OSError as exc:
             res = ProbeResult()
             res.error = str(exc) or exc.__class__.__name__

@@ -14,7 +14,10 @@ variables:
   PIP_ROOT_USER_ACTION: ignore
   TARGETS:
     value: ""
-    description: "Hosts to scan now, space or comma separated (example.com other.org:8443). Leave empty to rescan everything."
+    description: "Targets to scan now, space or comma separated: example.com, host:8443, ssh://host, ike://vpn-host, smtp://mx-host:587. Leave empty to rescan everything."
+  PROTOCOLS:
+    value: "tls,starttls,ssh,ike"
+    description: "Protocol families that may be scanned. Remove ssh or ike to switch those probes off."
   FORGET:
     value: ""
     description: "Hosts to remove from the published report."
@@ -36,7 +39,7 @@ pages:
     # rest; otherwise rescan the whole list. Variables are passed quoted and are
     # validated as host names by the scanner before any use. Abuse limits: at
     # most 10 ad hoc hosts per run, no rescan of the same host within 30
-    # minutes, public addresses and standard TLS ports only, denylist.txt honoured.
+    # minutes, public addresses and each protocol's standard ports only, denylist.txt honoured.
     - if [ -n "$TARGETS" ]; then MODE="--only-new"; else MODE=""; fi
     - >
       python -m scanner "$TARGETS"
@@ -44,6 +47,7 @@ pages:
       --previous "${CI_PAGES_URL}/data/results.json"
       --forget "$FORGET"
       --denylist denylist.txt
+      --protocols "$PROTOCOLS"
       --max-adhoc 10
       --cooldown 30
       --output public/data/results.json
