@@ -18,6 +18,8 @@ variables:
   PROTOCOLS:
     value: "tls,starttls,ssh,ike"
     description: "Protocol families that may be scanned. Remove ssh or ike to switch those probes off."
+  # Set SCAN_API_URL and TURNSTILE_SITE_KEY in Settings > CI/CD > Variables to
+  # enable the one-click Scan button (see worker/ and the README). Both are public values.
   FORGET:
     value: ""
     description: "Hosts to remove from the published report."
@@ -28,11 +30,14 @@ test:
     - pip install -q -r requirements.txt
     - python -m unittest -v
   rules:
+    - if: $CI_PIPELINE_SOURCE == "trigger"   # visitor-requested scans skip straight to scanning
+      when: never
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
 pages:
   stage: deploy
+  resource_group: pages   # one scan-and-publish at a time, so concurrent requests do not overwrite each other
   script:
     - pip install -q -r requirements.txt
     # With TARGETS set, scan just those and reuse the published results for the

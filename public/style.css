@@ -131,3 +131,5 @@ td.mono { white-space: nowrap; }
   .tags { grid-column: 1 / -1; justify-content: flex-start; max-width: none; }
   .kv { grid-template-columns: 1fr; gap: 0; } .kv dd { margin-bottom: 6px; }
 }
+.scan-check { margin-top: 12px; min-height: 0; }
+.scan button:disabled { opacity: .6; cursor: progress; }

@@ -101,6 +101,10 @@ def main(argv=None):
                         help="reuse previous results as-is; scan only targets named on the command line or missing")
     parser.add_argument("--project-url", default=os.environ.get("CI_PROJECT_URL", ""),
                         help="GitLab project URL, used by the site for its 'scan a site' link")
+    parser.add_argument("--scan-api", default=os.environ.get("SCAN_API_URL", ""),
+                        help="URL of the scan gateway (worker/); enables one-click scanning on the site")
+    parser.add_argument("--turnstile-sitekey", default=os.environ.get("TURNSTILE_SITE_KEY", ""),
+                        help="public Cloudflare Turnstile site key shown on the site")
     parser.add_argument("--ref", default=os.environ.get("CI_DEFAULT_BRANCH", "main"))
     parser.add_argument("-j", "--jobs", type=int, default=4, help="hosts scanned in parallel")
     parser.add_argument("-t", "--timeout", type=float, default=8.0, help="per-connection timeout in seconds")
@@ -179,6 +183,8 @@ def main(argv=None):
         "scanner_version": __version__,
         "project_url": args.project_url,
         "ref": args.ref,
+        "scan_api": args.scan_api,
+        "turnstile_sitekey": args.turnstile_sitekey,
         "results": [results[t] for t in sorted(results)],
     }
     if args.output:
