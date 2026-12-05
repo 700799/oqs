@@ -31,6 +31,17 @@ test:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
+test-python:   # the qguard package published on PyPI (python/)
+  stage: test
+  image: python:3.13-slim
+  script:
+    - cd python
+    - pip install -q --root-user-action ignore .
+    - python -m unittest
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
 pages:
   stage: deploy
   resource_group: pages   # one scan-and-publish at a time, so concurrent requests do not overwrite each other

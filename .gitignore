@@ -4,3 +4,6 @@ node_modules/
 .vercel/
 public/data/
 __pycache__/
+dist/
+build/
+*.egg-info/

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qguard"
+dynamic = ["version"]
+description = "Post-quantum readiness scanner: checks TLS, STARTTLS, SSH and IKEv2 servers for ML-KEM key exchange, protocol versions, ciphers and certificates"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["cryptography>=42"]
+keywords = ["post-quantum", "tls", "ml-kem", "ssh", "ikev2", "scanner", "security"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: OS Independent",
+  "Topic :: Security :: Cryptography",
+  "Topic :: System :: Networking",
+  "Environment :: Console",
+]
+
+[project.scripts]
+qguard = "qguard.__main__:main"
+
+[tool.setuptools]
+packages = ["qguard"]
+
+[tool.setuptools.dynamic]
+version = { attr = "qguard.__version__" }

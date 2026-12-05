@@ -6,7 +6,8 @@ post-quantum (ML-KEM) key exchange, which groups and ciphers it supports, what
 its certificate is signed with, and what software is serving it.
 
 Written in plain modern JavaScript with no dependencies. The same code runs on
-Cloudflare Workers, Vercel, Node, and in GitLab CI.
+Cloudflare Workers, Vercel, Node, and in GitLab CI. The scanner is also
+available as a Python package, `qguard` (see below).
 
 | Target | Example | What is scanned |
 | --- | --- | --- |
@@ -230,6 +231,29 @@ node bin/qguard.mjs --help
 npm test                                                  # loopback servers only
 ```
 
+## Python package (PyPI: `qguard`)
+
+`python/` holds the same scanner as a Python package, for people who want
+`pip install qguard` and a `qguard` command or a library. It has the command
+line and all four protocol scanners, not the web page.
+
+```sh
+pip install qguard
+qguard example.com ssh://host --protocols tls,ssh
+```
+
+To publish a release (needs a PyPI account and API token):
+
+```sh
+cd python
+python -m pip install build twine
+python -m build
+python -m twine upload dist/*
+```
+
+The version is `__version__` in `python/qguard/__init__.py`. Tests:
+`cd python && python -m unittest`.
+
 ## Layout
 
 ```
@@ -251,6 +275,7 @@ api/scan.js            Vercel function (vercel.json)
 bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
 public/                the page
+python/                the qguard package for PyPI (command line and library)
 targets.txt            hosts scanned on every GitLab run
 denylist.txt           hosts never scanned
 .gitlab-ci.yml         test + pages jobs
