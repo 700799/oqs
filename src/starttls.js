@@ -35,7 +35,7 @@ const HANDLERS = {
   async smtp(stream) {
     const [code, greeting] = await reply(stream);
     if (code !== '220') throw new StartTLSError(`unexpected SMTP greeting: ${greeting.at(-1).slice(0, 80)}`);
-    await send(stream, 'EHLO pq-scan.invalid');
+    await send(stream, 'EHLO qguard.invalid');
     const [ehlo, lines] = await reply(stream);
     if (ehlo !== '250') throw new StartTLSError(`EHLO rejected: ${lines.at(-1).slice(0, 80)}`);
     if (!lines.some((l) => l.slice(4).trim().toUpperCase() === 'STARTTLS')) throw new StartTLSError('server does not offer STARTTLS');

@@ -125,7 +125,7 @@ describe('abuse guards', () => {
   });
 
   it('enforces command-line limits', async () => {
-    const cli = (...args) => run(process.execPath, ['bin/pq-scan.mjs', ...args]).then((out) => [0, out.stderr], (err) => [err.code, err.stderr]);
+    const cli = (...args) => run(process.execPath, ['bin/qguard.mjs', ...args]).then((out) => [0, out.stderr], (err) => [err.code, err.stderr]);
     assert.match((await cli('a.example', 'b.example', 'c.example', '--max-adhoc', '2'))[1], /limit is 2/);
     assert.match((await cli('ssh://a.example', 'ike://b.example'))[1], /not enabled/);
     assert.match((await cli('a.example:8080'))[1], /not a standard tls port/);

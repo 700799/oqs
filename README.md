@@ -1,4 +1,4 @@
-# PQ Scan
+# QGuard
 
 A web page where you type a host and press **Scan** to see whether it is
 quantum-safe: which protocol versions it accepts, whether it negotiates
@@ -95,7 +95,7 @@ Applied to every scan request from the page, in this order:
   actually connected to.
 * **Cache:** a repeat scan of the same host within 30 minutes returns the stored
   result.
-* **Identifiable:** the single HTTP request carries a `pq-scan` User-Agent.
+* **Identifiable:** the single HTTP request carries a `qguard` User-Agent.
 * **Output handling:** the page renders server-supplied strings as text only.
 
 Rate limits, used puzzles and the cache live in memory, so on serverless hosts
@@ -110,7 +110,7 @@ on the server.
 
 GitLab Pages is static hosting, so the scan runs in this project's CI pipeline:
 
-1. The `pages` job runs `node bin/pq-scan.mjs` against `targets.txt` plus any
+1. The `pages` job runs `node bin/qguard.mjs` against `targets.txt` plus any
    hosts passed in the `TARGETS` pipeline variable.
 2. The scanner writes `public/data/results.json`.
 3. GitLab Pages publishes `public/`; `public/app.js` renders the report.
@@ -223,10 +223,10 @@ retroactively to recorded traffic the way broken key exchange can.
 Needs Node 22 or newer; there is nothing to install.
 
 ```sh
-node bin/pq-scan.mjs example.com other.org:8443           # summary on stdout
-node bin/pq-scan.mjs --protocols tls,starttls,ssh,ike ssh://host ike://vpn-host smtp://mx-host:587
-node bin/pq-scan.mjs -f targets.txt -o public/data/results.json
-node bin/pq-scan.mjs --help
+node bin/qguard.mjs example.com other.org:8443           # summary on stdout
+node bin/qguard.mjs --protocols tls,starttls,ssh,ike ssh://host ike://vpn-host smtp://mx-host:587
+node bin/qguard.mjs -f targets.txt -o public/data/results.json
+node bin/qguard.mjs --help
 npm test                                                  # loopback servers only
 ```
 
@@ -248,7 +248,7 @@ src/net-node.js        network access on Node
 src/net-cloudflare.js  network access on Cloudflare Workers
 src/worker.js          Cloudflare Worker entry point (wrangler.toml)
 api/scan.js            Vercel function (vercel.json)
-bin/pq-scan.mjs        command line scanner
+bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
 public/                the page
 targets.txt            hosts scanned on every GitLab run

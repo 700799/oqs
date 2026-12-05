@@ -23,4 +23,4 @@ createServer(async (req, res) => {
   } catch {
     res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found');
   }
-}).listen(port, bind, () => console.log(`PQ Scan on http://${bind}:${port}/`));
+}).listen(port, bind, () => console.log(`QGuard on http://${bind}:${port}/`));

@@ -1,13 +1,13 @@
 {
-  "name": "pq-scan",
+  "name": "qguard",
   "version": "2.0.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22" },
-  "bin": { "pq-scan": "bin/pq-scan.mjs" },
+  "bin": { "qguard": "bin/qguard.mjs" },
   "scripts": {
     "start": "node bin/serve.mjs",
-    "scan": "node bin/pq-scan.mjs",
+    "scan": "node bin/qguard.mjs",
     "test": "node --test test/*.test.mjs",
     "deploy": "wrangler deploy"
   }
