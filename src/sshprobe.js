@@ -83,7 +83,7 @@ export async function probe(net, address, port, timeoutMs = 8000) {
     const m = /^SSH-([\d.]+)-(.*)$/.exec(banner);
     Object.assign(info, { banner: banner.slice(0, 200), protocol_version: m ? m[1] : '?', software: (m ? m[2].trim() : banner).slice(0, 120) });
     if (info.protocol_version.startsWith('1.') && info.protocol_version !== '1.99') return info;   // SSH-1 only
-    await stream.write(ascii('SSH-2.0-pqscan_2.0\r\n'));
+    await stream.write(ascii('SSH-2.0-qguard_2.0\r\n'));
     const head = new Reader(await stream.readExact(5));
     const length = head.u32(), pad = head.u8();
     if (length < 2 || length > 65536) throw new Error('bad SSH packet length');

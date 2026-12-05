@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-// Command line scanner:  node bin/pq-scan.mjs example.com ssh://host ike://vpn-host
+// Command line scanner:  node bin/qguard.mjs example.com ssh://host ike://vpn-host
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import * as net from '../src/net-node.js';
 import { VERSION, denied, family, parseTarget, portAllowed, scan, targetKey } from '../src/scan.js';
 
-const HELP = `pq-scan ${VERSION}: post-quantum readiness scanner for TLS, STARTTLS, SSH and IKEv2
+const HELP = `qguard ${VERSION}: post-quantum readiness scanner for TLS, STARTTLS, SSH and IKEv2
 
-usage: pq-scan [options] [target ...]
+usage: qguard [options] [target ...]
   target                host, host:port, or URL such as ssh://host, ike://host, smtp://host:587
   -f, --targets-file F  file with one target per line (# comments allowed)
   -o, --output F        write the JSON report here (default: one summary line per target)
@@ -98,7 +98,7 @@ async function main() {
   if (unknown.length) throw new Error(`unknown protocol(s): ${unknown.sort().join(', ')}`);
   const policy = { denylist, anyPort: args['any-port'], protocols };
   const options = { timeoutMs: number('timeout') * 1000, allowPrivate: args['allow-private'] };
-  if (/^https:\/\/[\w./~-]+$/.test(args.contact)) options.userAgent = `pq-scan/${VERSION} (TLS configuration check; +${args.contact})`;
+  if (/^https:\/\/[\w./~-]+$/.test(args.contact)) options.userAgent = `qguard/${VERSION} (TLS configuration check; +${args.contact})`;
 
   const adhoc = normalise(positionals.flatMap(split), policy);
   const maxAdhoc = number('max-adhoc'), cooldown = number('cooldown'), maxTargets = number('max-targets');
@@ -150,4 +150,4 @@ async function main() {
   return 0;
 }
 
-main().then((code) => { process.exitCode = code; }, (err) => { note(`pq-scan: ${err.message}`); process.exitCode = 2; });
+main().then((code) => { process.exitCode = code; }, (err) => { note(`qguard: ${err.message}`); process.exitCode = 2; });

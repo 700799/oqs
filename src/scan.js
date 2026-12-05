@@ -163,7 +163,7 @@ export function fingerprintStack(headers) {
 }
 
 export class Scanner {
-  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, userAgent = `pq-scan/${VERSION} (TLS configuration check)` }) {
+  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
     Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, userAgent });
     this.address = null;
     this.banner = null;
@@ -311,7 +311,7 @@ export class Scanner {
    * certificate chain, which TLS 1.3 sends encrypted, and learn the ALPN protocol.
    */
   async handshake() {
-    const conn = { library: 'pq-scan (WebCrypto)' };
+    const conn = { library: 'qguard (WebCrypto)' };
     let ders = [];
     try {
       const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs: this.timeoutMs, prelude: this.prelude }));
@@ -434,7 +434,7 @@ export class Scanner {
     const [tls13, legacy, [conn, ders], [http, platform]] = await Promise.all([
       raw[0x0304] ? this.tls13() : null,
       top ? this.legacy(top) : [null, []],
-      raw[0x0304] ? this.handshake() : [{ library: 'pq-scan (WebCrypto)' }, []],
+      raw[0x0304] ? this.handshake() : [{ library: 'qguard (WebCrypto)' }, []],
       this.proto === 'tls' ? this.http() : [null, null],
     ]);
     result.tls13 = tls13;

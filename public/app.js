@@ -1,4 +1,4 @@
-/* PQ Scan front end. Everything rendered from data/results.json.
+/* QGuard front end. Everything rendered from data/results.json.
    Scan data contains strings chosen by remote servers (headers, certificate
    names), so the DOM is built with textContent only; never innerHTML. */
 (function () {
@@ -330,7 +330,7 @@
       chips.appendChild(b);
     });
     $("foot-meta").textContent = state.report.generated_at
-      ? "Last scan " + fmtDate(state.report.generated_at) + " · pq-scan " + (state.report.scanner_version || "")
+      ? "Last scan " + fmtDate(state.report.generated_at) + " · qguard " + (state.report.scanner_version || "")
       : (state.instant ? "Your recent scans are kept in this browser only." : "");
     $("foot-json").hidden = !state.report.generated_at;
     if (/^https:\/\//.test(state.report.project_url || "")) {
@@ -376,7 +376,7 @@
 
   // ---- live scanning: the site itself has /api/scan (Cloudflare Worker, Vercel or bin/serve.mjs) ----
   var instant = { on: false, sitekey: "", protocols: ["tls"], info: null, loadedAt: 0 };
-  var STORE_KEY = "pqscan.results.v1";
+  var STORE_KEY = "qguard.results.v1";
 
   function loadSaved() {
     try {
@@ -516,7 +516,7 @@
       help.appendChild(document.createTextNode(" opens this project's pipeline form with the host filled in. Press \"New pipeline\" there (project members only); the result appears here in a couple of minutes."));
     } else {
       help.appendChild(document.createTextNode("Scans run in the project's CI pipeline. Locally, run "));
-      help.appendChild(h("code", { text: "node bin/pq-scan.mjs " + target }));
+      help.appendChild(h("code", { text: "node bin/qguard.mjs " + target }));
       help.appendChild(document.createTextNode("."));
     }
   }

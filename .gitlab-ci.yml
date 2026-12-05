@@ -1,4 +1,4 @@
-# PQ Scan on GitLab Pages: scan the target list and publish the report.
+# QGuard on GitLab Pages: scan the target list and publish the report.
 #
 # This is the static, scheduled mode. For live scans from the page, deploy the
 # same repository as a Cloudflare Worker or on Vercel instead (see README).
@@ -42,7 +42,7 @@ pages:
     # minutes, public addresses and each protocol's standard ports only, denylist.txt honoured.
     - if [ -n "$TARGETS" ]; then MODE="--only-new"; else MODE=""; fi
     - >
-      node bin/pq-scan.mjs "$TARGETS"
+      node bin/qguard.mjs "$TARGETS"
       --targets-file targets.txt
       --previous "${CI_PAGES_URL}/data/results.json"
       --forget "$FORGET"
