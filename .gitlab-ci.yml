@@ -1,0 +1,58 @@
+# QGuard on GitLab Pages: scan the target list and publish the report.
+#
+# This is the static, scheduled mode. For live scans from the page, deploy the
+# same repository as a Cloudflare Worker or on Vercel instead (see README).
+#
+# Runs on every push to the default branch, on a schedule if you create one
+# (Build > Pipeline schedules), and on demand from Build > Pipelines > New
+# pipeline, where TARGETS can name extra hosts. The site's "Scan a site" form
+# links to that page with TARGETS filled in.
+
+image: node:22-slim
+
+stages: [test, deploy]
+
+variables:
+  TARGETS:
+    value: ""
+    description: "Targets to scan now, space or comma separated: example.com, host:8443, ssh://host, ike://vpn-host, smtp://mx-host:587. Leave empty to rescan everything."
+  PROTOCOLS:
+    value: "tls,starttls,ssh,ike"
+    description: "Protocol families that may be scanned. Remove ssh or ike to switch those probes off."
+  FORGET:
+    value: ""
+    description: "Hosts to remove from the published report."
+
+test:
+  stage: test
+  script:
+    - npm test
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+pages:
+  stage: deploy
+  resource_group: pages   # one scan-and-publish at a time, so concurrent requests do not overwrite each other
+  script:
+    # With TARGETS set, scan just those and reuse the published results for the
+    # rest; otherwise rescan the whole list. Variables are passed quoted and are
+    # validated as host names by the scanner before any use. Abuse limits: at
+    # most 10 ad hoc hosts per run, no rescan of the same host within 30
+    # minutes, public addresses and each protocol's standard ports only, denylist.txt honoured.
+    - if [ -n "$TARGETS" ]; then MODE="--only-new"; else MODE=""; fi
+    - >
+      node bin/qguard.mjs "$TARGETS"
+      --targets-file targets.txt
+      --previous "${CI_PAGES_URL}/data/results.json"
+      --forget "$FORGET"
+      --denylist denylist.txt
+      --protocols "$PROTOCOLS"
+      --max-adhoc 10
+      --cooldown 30
+      --output public/data/results.json
+      $MODE
+  artifacts:
+    paths: [public]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

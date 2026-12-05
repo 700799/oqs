@@ -1,0 +1,25 @@
+# Hosts scanned on every pipeline run. One per line: host or host:port.
+# Hosts scanned ad hoc from the site's "Scan a site" form are remembered
+# separately (carried over from the previously published report); remove
+# those by running a pipeline with the FORGET variable.
+
+gitlab.com
+github.com
+cloudflare.com
+google.com
+wikipedia.org
+microsoft.com
+apple.com
+amazon.com
+mozilla.org
+letsencrypt.org
+nist.gov
+pq.cloudflareresearch.com
+
+# Cloud provider endpoints (any HTTPS API endpoint can be listed)
+s3.amazonaws.com
+kms.us-east-1.amazonaws.com
+storage.googleapis.com
+cloudkms.googleapis.com
+management.azure.com
+login.microsoftonline.com

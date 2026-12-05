@@ -1,0 +1,6 @@
+{
+  "outputDirectory": "public",
+  "functions": {
+    "api/scan.js": { "maxDuration": 60, "includeFiles": "denylist.txt" }
+  }
+}

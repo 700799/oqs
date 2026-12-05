@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QGuard: is this site quantum-safe?</title>
+<meta name="description" content="Scans websites for post-quantum TLS: ML-KEM key exchange, TLS versions, cipher suites, certificates and serving stack.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https:; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow">QGuard · post-quantum scanner</p>
+    <h1>Is this site quantum-safe?</h1>
+    <p class="lede">Checks whether a server negotiates post-quantum key exchange, which protocol versions,
+      groups and ciphers it accepts, what its certificate is signed with, and what software is serving it.
+      Covers HTTPS and other TLS services, mail STARTTLS, SSH, and IKEv2 VPN gateways.</p>
+    <form id="scan-form" class="scan" autocomplete="off">
+      <label for="scan-input">Scan a site</label>
+      <div class="scan-row">
+        <input id="scan-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
+               placeholder="example.com, ssh://host, ike://vpn-host, smtp://mx-host" aria-describedby="scan-help">
+        <button id="scan-button" type="submit">Scan</button>
+      </div>
+      <div id="captcha-row" class="captcha" hidden>
+        <img id="captcha-img" width="220" height="76" alt="Verification image with five letters and digits">
+        <div>
+          <label for="captcha-input">Type the characters shown</label>
+          <div class="scan-row">
+            <input id="captcha-input" type="text" maxlength="8" spellcheck="false" autocapitalize="characters" autocomplete="off">
+            <button id="captcha-new" type="button" class="ghost">New image</button>
+          </div>
+        </div>
+      </div>
+      <div id="scan-check" class="scan-check"></div>
+      <p id="scan-help" class="help" role="status"></p>
+    </form>
+  </div>
+</header>
+
+<main class="wrap">
+  <section id="summary" class="summary" aria-label="Summary"></section>
+
+  <section aria-label="Results">
+    <div class="toolbar">
+      <input id="filter" type="search" placeholder="Filter by host, group, stack..." aria-label="Filter results">
+      <div id="chips" class="chips" role="group" aria-label="Filter by verdict"></div>
+    </div>
+    <div id="results" class="results" aria-live="polite"></div>
+    <p id="empty" class="empty" hidden></p>
+  </section>
+
+  <section class="about">
+    <h2>How to read the results</h2>
+    <div class="cols">
+      <div>
+        <h3>What "quantum-safe" means here</h3>
+        <p>A large quantum computer running Shor's algorithm breaks RSA, Diffie-Hellman and elliptic curves.
+          Two parts of TLS depend on them, with very different urgency:</p>
+        <ul>
+          <li><strong>Key exchange</strong> is urgent. An attacker can record traffic today and decrypt it
+            once a quantum computer exists ("harvest now, decrypt later"). The fix is an ML-KEM group
+            (FIPS 203) in TLS 1.3, normally the hybrid <code>X25519MLKEM768</code>.</li>
+          <li><strong>Authentication</strong> (the certificate) can only be attacked live, after such a
+            computer exists. Public CAs do not issue ML-DSA (FIPS 204) certificates yet, so a classical
+            certificate is expected and does not lower the grade below A.</li>
+          <li><strong>Symmetric ciphers</strong> are only mildly affected (Grover's algorithm). AES-256 and
+            ChaCha20 keep a comfortable margin; AES-128 is still accepted by NIST but not by CNSA 2.0.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Grades</h3>
+        <dl class="grades">
+          <dt><span class="grade g-Ap">A+</span></dt><dd>Post-quantum key exchange by default and a post-quantum certificate chain.</dd>
+          <dt><span class="grade g-A">A</span></dt><dd>Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers.</dd>
+          <dt><span class="grade g-B">B</span></dt><dd>Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, or a classical server preference hold it back.</dd>
+          <dt><span class="grade g-C">C</span></dt><dd>No post-quantum key exchange; otherwise modern TLS 1.3.</dd>
+          <dt><span class="grade g-D">D</span></dt><dd>No post-quantum key exchange and a dated setup (no TLS 1.3, TLS 1.0/1.1, weak ciphers).</dd>
+          <dt><span class="grade g-F">F</span></dt><dd>Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers.</dd>
+        </dl>
+      </div>
+    </div>
+    <h3>Quantum-safe features, and what each one does</h3>
+    <p>Every result has a "Quantum-safe features" checklist. These are the items on it:</p>
+    <div class="scroll"><table class="glossary">
+      <thead><tr><th>Feature</th><th>What it does</th><th>Where</th></tr></thead>
+      <tbody>
+        <tr><td><strong>ML-KEM key exchange</strong><br><span class="muted">FIPS 203, formerly Kyber</span></td>
+          <td>Agrees the session's secret key with a lattice-based method that Shor's algorithm cannot break.
+            Stops "harvest now, decrypt later": traffic recorded today stays unreadable to a future quantum computer.</td>
+          <td>TLS 1.3, SSH, IKEv2</td></tr>
+        <tr><td><strong>Hybrid key exchange</strong><br><span class="muted"><code>X25519MLKEM768</code>, <code>SecP256r1MLKEM768</code>, <code>SecP384r1MLKEM1024</code>, <code>mlkem768x25519-sha256</code></span></td>
+          <td>Runs a classical exchange and ML-KEM together and mixes both into the key. An attacker must break
+            both, so the connection is never weaker than today's even if a flaw is found in the new algorithm.</td>
+          <td>TLS 1.3, SSH, IKEv2</td></tr>
+        <tr><td><strong>Post-quantum by default</strong></td>
+          <td>The server picks the post-quantum group whenever a client offers it, so current browsers get
+            protection automatically.</td><td>TLS 1.3</td></tr>
+        <tr><td><strong>TLS 1.3</strong></td>
+          <td>The only TLS version that can carry ML-KEM. Also guarantees forward secrecy and protects the
+            negotiation against downgrade attacks.</td><td>TLS</td></tr>
+        <tr><td><strong>Forward secrecy</strong></td>
+          <td>A fresh, throw-away key pair for every session. Breaking the server's long-term key later does
+            not unlock past sessions; each recorded session must be attacked separately.</td><td>TLS, SSH, IKEv2</td></tr>
+        <tr><td><strong>ML-DSA / SLH-DSA certificates</strong><br><span class="muted">FIPS 204 (Dilithium), FIPS 205 (SPHINCS+)</span></td>
+          <td>Signatures a quantum computer cannot forge, used to prove the server's identity. Prevents future
+            impersonation. Public CAs do not issue these yet, so "No" is normal today.</td><td>TLS certificates</td></tr>
+        <tr><td><strong>256-bit symmetric encryption</strong><br><span class="muted">AES-256, ChaCha20</span></td>
+          <td>Grover's algorithm at most halves effective key length, so 256-bit keys keep about 128 bits of
+            security against a quantum attacker.</td><td>TLS, SSH, IKEv2</td></tr>
+        <tr><td><strong>SHA-384 hashing</strong></td>
+          <td>A wider margin against quantum collision and preimage searches in the handshake and key
+            derivation. Required by CNSA 2.0.</td><td>TLS</td></tr>
+        <tr><td><strong>Streamlined NTRU Prime hybrid</strong><br><span class="muted"><code>sntrup761x25519-sha512</code></span></td>
+          <td>The post-quantum hybrid OpenSSH shipped before ML-KEM was standardised. Still considered sound.</td><td>SSH</td></tr>
+        <tr><td><strong>Additional key exchange</strong><br><span class="muted">RFC 9370, with RFC 9242</span></td>
+          <td>Lets an IPsec gateway add ML-KEM on top of classical Diffie-Hellman when a tunnel is set up. The
+            intermediate exchange carries the larger post-quantum keys.</td><td>IKEv2</td></tr>
+        <tr><td><strong>Post-quantum preshared keys</strong><br><span class="muted">PPK, RFC 8784</span></td>
+          <td>Mixes a pre-shared secret into the tunnel keys, so an attacker without it cannot derive them even
+            after breaking Diffie-Hellman. Only protects peers configured with one.</td><td>IKEv2</td></tr>
+      </tbody>
+    </table></div>
+    <h3>How the scan works</h3>
+    <p>A browser cannot open raw TLS connections, so the scan runs on the server behind this page (or, on
+      a static GitLab Pages copy, in the project's CI pipeline). The scanner sends hand-built TLS
+      ClientHello messages, one per question. For TLS 1.3 it offers its groups with an empty key share; a
+      server that supports one replies with a HelloRetryRequest naming it, which reveals ML-KEM support
+      without completing a handshake. Groups and cipher suites are enumerated by offering everything and
+      striking each winner. TLS 1.2 curves, DH sizes and signatures come from the plaintext
+      ServerKeyExchange. One real TLS 1.3 key exchange decrypts the certificate chain, and one
+      <code>HEAD /</code> request reads the server headers.</p>
+    <p><strong>Other protocols.</strong> Prefix the host to choose one:
+      <code>smtp://</code>, <code>imap://</code>, <code>pop3://</code>, <code>ftp://</code> and <code>ldap://</code>
+      upgrade with STARTTLS and then run the same TLS checks. <code>ssh://</code> reads the algorithm list an SSH
+      server announces before key exchange (one connection). <code>ike://</code> sends IKEv2 IKE_SA_INIT
+      requests over UDP to an IPsec gateway and reads which key exchanges it accepts, including ML-KEM as an
+      additional key exchange (RFC 9370) and post-quantum preshared keys (RFC 8784). WireGuard and OpenVPN
+      cannot be checked from outside.</p>
+    <p class="muted">Limits: HTTP/3 is noted but not probed, one IP address per host, and VPN and SSH
+      authentication is not visible to an outside scan. The certificate's name, dates and algorithms are
+      checked; whether it chains to a trusted root CA is verified only where the hosting platform allows
+      it. IKEv2 needs UDP and is not available on every host. Results reflect what the scanner saw from
+      its own network at scan time. Only scan hosts you are entitled to test.</p>
+  </section>
+</main>
+
+<footer class="wrap foot">
+  <span id="foot-meta"></span>
+  <a id="foot-json" href="data/results.json">Raw JSON</a>
+  <a id="foot-src" hidden>Source</a>
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
