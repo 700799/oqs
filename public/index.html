@@ -123,13 +123,14 @@
       </tbody>
     </table></div>
     <h3>How the scan works</h3>
-    <p>A static page cannot open raw TLS connections, so scans run in this project's GitLab CI pipeline and
-      the page shows the stored results. The scanner sends hand-built TLS ClientHello messages, one per
-      question. For TLS 1.3 it offers a single group with an empty key share; a server that supports the
-      group replies with a HelloRetryRequest naming it, which reveals ML-KEM support without completing a
-      handshake. Cipher suites are enumerated by offering everything and striking each winner. TLS 1.2
-      curves, DH sizes and signatures come from the plaintext ServerKeyExchange. One ordinary handshake
-      reads the certificate chain, and one <code>HEAD /</code> request reads the server headers.</p>
+    <p>A browser cannot open raw TLS connections, so the scan runs on the server behind this page (or, on
+      a static GitLab Pages copy, in the project's CI pipeline). The scanner sends hand-built TLS
+      ClientHello messages, one per question. For TLS 1.3 it offers its groups with an empty key share; a
+      server that supports one replies with a HelloRetryRequest naming it, which reveals ML-KEM support
+      without completing a handshake. Groups and cipher suites are enumerated by offering everything and
+      striking each winner. TLS 1.2 curves, DH sizes and signatures come from the plaintext
+      ServerKeyExchange. One real TLS 1.3 key exchange decrypts the certificate chain, and one
+      <code>HEAD /</code> request reads the server headers.</p>
     <p><strong>Other protocols.</strong> Prefix the host to choose one:
       <code>smtp://</code>, <code>imap://</code>, <code>pop3://</code>, <code>ftp://</code> and <code>ldap://</code>
       upgrade with STARTTLS and then run the same TLS checks. <code>ssh://</code> reads the algorithm list an SSH
@@ -137,11 +138,11 @@
       requests over UDP to an IPsec gateway and reads which key exchanges it accepts, including ML-KEM as an
       additional key exchange (RFC 9370) and post-quantum preshared keys (RFC 8784). WireGuard and OpenVPN
       cannot be checked from outside.</p>
-    <p class="muted">Limits: HTTP/3 is noted but not probed, one IP address per host, VPN and SSH
-      authentication is not visible to an outside scan,
-      
-      and results reflect what the scanner saw from the CI runner's network at scan time. Only scan hosts
-      you are entitled to test.</p>
+    <p class="muted">Limits: HTTP/3 is noted but not probed, one IP address per host, and VPN and SSH
+      authentication is not visible to an outside scan. The certificate's name, dates and algorithms are
+      checked; whether it chains to a trusted root CA is verified only where the hosting platform allows
+      it. IKEv2 needs UDP and is not available on every host. Results reflect what the scanner saw from
+      its own network at scan time. Only scan hosts you are entitled to test.</p>
   </section>
 </main>
 

@@ -1,0 +1,94 @@
+// Network adapter for Node: TCP via node:net, UDP via node:dgram, system DNS.
+import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import tls from 'node:tls';
+
+export const name = 'node';
+export const supportsUdp = true;
+export const maxConnections = Infinity;
+export const maxParallel = 4;
+
+export function connect(address, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: address, port });
+    const chunks = [];
+    let waiter = null, ended = false, failure = null;
+    const wake = () => { if (waiter) { const w = waiter; waiter = null; w(); } };
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('timeout')); }, timeoutMs);
+    socket.on('data', (d) => { chunks.push(new Uint8Array(d.buffer, d.byteOffset, d.length).slice()); wake(); });
+    socket.on('end', () => { ended = true; wake(); });
+    socket.on('close', () => { ended = true; wake(); });
+    socket.on('error', (err) => { failure = err; ended = true; clearTimeout(timer); reject(err); wake(); });
+    socket.on('connect', () => {
+      clearTimeout(timer);
+      resolve({
+        async read() {
+          for (;;) {
+            if (chunks.length) return chunks.shift();
+            if (failure) throw failure;
+            if (ended) return null;
+            await new Promise((r) => { waiter = r; });
+          }
+        },
+        write: (data) => new Promise((res, rej) => socket.write(data, (err) => (err ? rej(err) : res()))),
+        close: () => socket.destroy(),
+      });
+    });
+  });
+}
+
+/** One UDP request/response. Resolves with the datagram, or null on timeout. */
+export function udpExchange(address, port, packet, timeoutMs, accept) {
+  return new Promise((resolve, reject) => {
+    const sock = dgram.createSocket(address.includes(':') ? 'udp6' : 'udp4');
+    const finish = (fn, value) => { clearTimeout(timer); try { sock.close(); } catch { /* closed */ } fn(value); };
+    const timer = setTimeout(() => finish(resolve, null), timeoutMs);
+    sock.on('error', (err) => finish(reject, err));
+    sock.on('message', (msg) => {
+      const data = new Uint8Array(msg.buffer, msg.byteOffset, msg.length).slice();
+      if (!accept || accept(data)) finish(resolve, data);
+    });
+    sock.connect(port, address, () => sock.send(packet, (err) => { if (err) finish(reject, err); }));
+  });
+}
+
+export async function resolve(host) {
+  if (net.isIP(host)) return [host];
+  const found = await dns.lookup(host, { all: true });
+  return [...new Set(found.sort((a, b) => a.family - b.family).map((a) => a.address))];
+}
+
+/**
+ * One HEAD request over the platform's own TLS stack. Also reports whether
+ * Node's certificate store trusts the chain.
+ */
+export function httpHead(address, port, host, userAgent, timeoutMs) {
+  return new Promise((resolve) => {
+    const isIp = net.isIP(host) !== 0;
+    const socket = tls.connect({ host: address, port, servername: isIp ? undefined : host, rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] });
+    let data = '', trust = null;
+    const finish = () => {
+      clearTimeout(timer);
+      socket.destroy();
+      const lines = data.split('\r\n\r\n')[0].split('\r\n');
+      if (!lines[0].startsWith('HTTP/')) return resolve(trust ? { status: null, headers: {}, trust } : null);
+      const headers = {};
+      for (const line of lines.slice(1)) {
+        const at = line.indexOf(':');
+        if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] ??= line.slice(at + 1).trim();
+      }
+      const code = lines[0].split(' ')[1];
+      resolve({ status: /^\d+$/.test(code ?? '') ? Number(code) : null, headers, trust });
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    socket.setEncoding('latin1');
+    socket.on('secureConnect', () => {
+      trust = { authorized: socket.authorized, error: socket.authorized ? null : String(socket.authorizationError || 'validation failed') };
+      socket.write(`HEAD / HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ${userAgent}\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
+    });
+    socket.on('data', (chunk) => { data += chunk; if (data.includes('\r\n\r\n') || data.length > 65536) finish(); });
+    socket.on('error', finish);
+    socket.on('close', finish);
+  });
+}
