@@ -1,0 +1,14 @@
+{
+  "name": "pq-scan",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "pq-scan": "bin/pq-scan.mjs" },
+  "scripts": {
+    "start": "node bin/serve.mjs",
+    "scan": "node bin/pq-scan.mjs",
+    "test": "node --test test/*.test.mjs",
+    "deploy": "wrangler deploy"
+  }
+}

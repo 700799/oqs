@@ -1,0 +1,18 @@
+# Cloudflare Worker: serves the page (public/) and runs live scans at /api/scan.
+#
+#   npx wrangler secret put SCAN_SECRET     # any long random string; signs puzzles and CAPTCHAs
+#   npx wrangler deploy
+#
+# Optional: replace the built-in image CAPTCHA with Cloudflare Turnstile by
+# setting TURNSTILE_SITE_KEY below and `npx wrangler secret put TURNSTILE_SECRET`.
+name = "pq-scan"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./public"
+
+[vars]
+# Protocol families visitors may scan: tls, starttls, ssh. (IKEv2 needs UDP, which Workers do not have.)
+PUBLIC_PROTOCOLS = "tls,starttls,ssh"
+SCAN_DIFFICULTY = "16"

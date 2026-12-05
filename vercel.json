@@ -1,6 +1,6 @@
 {
   "outputDirectory": "public",
   "functions": {
-    "api/scan.py": { "maxDuration": 60, "excludeFiles": "{tests,worker,.git}/**" }
+    "api/scan.js": { "maxDuration": 60, "includeFiles": "denylist.txt" }
   }
 }

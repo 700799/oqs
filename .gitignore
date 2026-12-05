@@ -1,4 +1,5 @@
-__pycache__/
-*.pyc
-.venv/
+node_modules/
+.wrangler/
+.dev.vars
+.vercel/
 public/data/

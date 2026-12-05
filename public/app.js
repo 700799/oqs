@@ -145,7 +145,7 @@
     var cert = r.certificate || {};
     body.appendChild(h("h3", { text: "Certificate chain" }));
     if (cert.chain && cert.chain.length) {
-      body.appendChild(kv([["Trusted by scanner", cert.trusted == null ? "not checked" : (cert.trusted ? "Yes" : "No: " + (cert.trust_error || "validation failed"))]]));
+      body.appendChild(kv([["Trusted by scanner", cert.trusted == null ? "Name and dates valid; chain to a root CA not verified" : (cert.trusted ? "Yes" : "No: " + (cert.trust_error || "validation failed"))]]));
       body.appendChild(table(["#", "Subject", "Issuer", "Public key", "Signature", "Valid until"], cert.chain.map(function (c, i) {
         if (c.error) return [i, c.error, "", "", "", ""];
         var key = c.key_type + (c.key_bits ? " " + c.key_bits : "");
@@ -339,7 +339,7 @@
     }
   }
 
-  // Mirrors scanner.scan.parse_target and target_key.
+  // Mirrors parseTarget and targetKey in src/scan.js.
   var SCHEMES = { https: ["tls", 443], http: ["tls", 443], tls: ["tls", 443], ssl: ["tls", 443],
     smtps: ["tls", 465], imaps: ["tls", 993], pop3s: ["tls", 995], ldaps: ["tls", 636], ftps: ["tls", 990],
     ssh: ["ssh", 22], sftp: ["ssh", 22], ike: ["ike", 500], ikev2: ["ike", 500], ipsec: ["ike", 500],
@@ -358,28 +358,13 @@
     return scheme[0] === "tls" ? name : scheme[0] + "://" + name;
   }
 
-  // ---- one-click scanning through the gateway (when the report configures one) ----
-  var COOLDOWN_MIN = 30, POLL_MS = 10000, POLL_MAX_MS = 6 * 60 * 1000;
-  var direct = { api: null, widget: null, busy: false };
+  var direct = { widget: null, busy: false };
 
   function setHelp(text, isError) {
     var help = $("scan-help");
     help.className = "help" + (isError ? " err" : "");
     help.textContent = text || "";
     return help;
-  }
-
-  function setupDirectScan(report) {
-    var api = report.scan_api || "", key = report.turnstile_sitekey || "";
-    if (!/^https:\/\/[a-z0-9.-]+(\/[\w\/.-]*)?$/i.test(api) || !/^[\w-]{10,80}$/.test(key)) return;
-    direct.api = api.replace(/\/$/, "");
-    window.pqTurnstileReady = function () {
-      direct.widget = window.turnstile.render("#scan-check", { sitekey: key, theme: "dark" });
-    };
-    var script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=pqTurnstileReady";
-    script.async = true;
-    document.head.appendChild(script);
   }
 
   function showTarget(target) {
@@ -389,67 +374,7 @@
     openHash();
   }
 
-  function findResult(report, target) {
-    return (report.results || []).filter(function (r) { return r.target === target; })[0];
-  }
-
-  function waitForResult(target, since) {
-    var started = Date.now();
-    function tick() {
-      fetch("data/results.json", { cache: "no-store" })
-        .then(function (resp) { return resp.ok ? resp.json() : null; })
-        .catch(function () { return null; })
-        .then(function (report) {
-          var hit = report && findResult(report, target);
-          if (hit && new Date(hit.scanned_at).getTime() >= since - 5000) {
-            state.report = report;
-            direct.busy = false; $("scan-button").disabled = false;
-            setHelp("Scan of " + target + " finished.");
-            showTarget(target);
-            return;
-          }
-          if (Date.now() - started > POLL_MAX_MS) {
-            direct.busy = false; $("scan-button").disabled = false;
-            setHelp("No result arrived for " + target + ". The scanner refuses hosts that do not resolve to a public address or that use non-standard ports; otherwise try again later.", true);
-            return;
-          }
-          var secs = Math.round((Date.now() - started) / 1000);
-          setHelp("Scanning " + target + "... this usually takes one to two minutes (" + secs + " s so far). You can leave this page open.");
-          setTimeout(tick, POLL_MS);
-        });
-    }
-    tick();
-  }
-
-  function directScan(target) {
-    var existing = state.report && findResult(state.report, target);
-    if (existing && existing.status === "ok") {
-      var age = (Date.now() - new Date(existing.scanned_at).getTime()) / 60000;
-      if (age < COOLDOWN_MIN) {
-        setHelp(target + " was scanned " + Math.max(1, Math.round(age)) + " min ago; showing that result. It can be rescanned after " + COOLDOWN_MIN + " minutes.");
-        showTarget(target);
-        return;
-      }
-    }
-    var token = direct.widget != null && window.turnstile ? window.turnstile.getResponse(direct.widget) : "";
-    if (!token) { setHelp("Complete the verification below, then press Scan.", true); return; }
-    direct.busy = true; $("scan-button").disabled = true;
-    setHelp("Starting scan of " + target + "...");
-    fetch(direct.api + "/scan", { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ target: target, token: token }) })
-      .then(function (resp) { return resp.json().catch(function () { return {}; }).then(function (data) { return { ok: resp.status === 202, data: data }; }); })
-      .then(function (out) {
-        window.turnstile.reset(direct.widget);  // tokens are single-use
-        if (!out.ok) throw new Error(out.data.error || "The scan could not be started.");
-        waitForResult(out.data.target || target, Date.now());
-      })
-      .catch(function (err) {
-        direct.busy = false; $("scan-button").disabled = false;
-        setHelp(err.message === "Failed to fetch" ? "Could not reach the scan service." : err.message, true);
-      });
-  }
-
-  // ---- instant scanning: the site itself has /api/scan (Vercel or serve.py) ----
+  // ---- live scanning: the site itself has /api/scan (Cloudflare Worker, Vercel or bin/serve.mjs) ----
   var instant = { on: false, sitekey: "", protocols: ["tls"], info: null, loadedAt: 0 };
   var STORE_KEY = "pqscan.results.v1";
 
@@ -578,7 +503,6 @@
       return;
     }
     if (instant.on) { instantScan(target); return; }
-    if (direct.api) { directScan(target); return; }
     var existing = state.report && state.report.results.some(function (r) { return r.target === target; });
     var project = state.report && /^https:\/\//.test(state.report.project_url || "") ? state.report.project_url : null;
     if (existing) {
@@ -592,7 +516,7 @@
       help.appendChild(document.createTextNode(" opens this project's pipeline form with the host filled in. Press \"New pipeline\" there (project members only); the result appears here in a couple of minutes."));
     } else {
       help.appendChild(document.createTextNode("Scans run in the project's CI pipeline. Locally, run "));
-      help.appendChild(h("code", { text: "python -m scanner " + target }));
+      help.appendChild(h("code", { text: "node bin/pq-scan.mjs " + target }));
       help.appendChild(document.createTextNode("."));
     }
   }
@@ -606,7 +530,7 @@
       .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
       .catch(function () { return { results: [], project_url: "" }; });
   }
-  // Does this site have its own scan API? (Yes on Vercel or serve.py; no on GitLab Pages.)
+  // Does this site have its own scan API? (Yes on a Cloudflare Worker, Vercel or bin/serve.mjs; no on GitLab Pages.)
   function probeInstant() {
     return fetch("api/scan", { cache: "no-store" })
       .then(function (resp) { return resp.ok ? resp.json() : null; })
@@ -624,8 +548,6 @@
       report.results.forEach(function (r) { have[r.target] = true; });
       loadSaved().reverse().forEach(function (r) { if (!have[r.target]) report.results.push(r); });
       state.instant = true;
-    } else {
-      setupDirectScan(report);
     }
     renderSummary(); render(); openHash();
   });
