@@ -218,7 +218,7 @@ example.com                        A   Quantum-safe key exchange    kex=X25519ML
 
 ## Links
 
-- Source, tests and a Jupyter notebook that walks through every component: https://github.com/700799/oqs
+- Source, tests and a Jupyter notebook that walks through every component: https://github.com/700799/qguard
 - NIST FIPS 203, the ML-KEM standard: https://csrc.nist.gov/pubs/fips/203/final
 
 qguard is MIT licensed.

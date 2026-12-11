@@ -21,6 +21,11 @@ classifiers = [
   "Environment :: Console",
 ]
 
+[project.urls]
+Homepage = "https://github.com/700799/qguard"
+Source = "https://github.com/700799/qguard"
+Issues = "https://github.com/700799/qguard/issues"
+
 [project.scripts]
 qguard = "qguard.__main__:main"
 
