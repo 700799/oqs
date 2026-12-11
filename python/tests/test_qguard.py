@@ -165,7 +165,8 @@ class ParsingTests(unittest.TestCase):
 class AbuseGuardTests(unittest.TestCase):
     def test_public_address(self):
         for addr in ("127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.9", "169.254.169.254", "100.64.0.1",
-                     "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "0.0.0.0", "224.0.0.1", "nonsense"):
+                     "::1", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "0.0.0.0", "224.0.0.1", "nonsense",
+                     "64:ff9b::a00:1", "64:ff9b:1::a00:1", "2002:0a00:0001::1", "2001:0:a00:1::1", "2001:db8::1"):
             self.assertFalse(is_public_address(addr), addr)
         for addr in ("1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"):
             self.assertTrue(is_public_address(addr), addr)
