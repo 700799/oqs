@@ -1,0 +1,3 @@
+# Hosts that must never be scanned, one per line. Subdomains are covered too.
+# Add an entry when a site operator asks to be left out; any stored result for
+# it is dropped on the next run.

@@ -1,0 +1,16 @@
+{
+  "name": "qguard",
+  "version": "2.1.0",
+  "private": true,
+  "license": "MIT",
+  "author": "700799",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "qguard": "bin/qguard.mjs" },
+  "scripts": {
+    "start": "node bin/serve.mjs",
+    "scan": "node bin/qguard.mjs",
+    "test": "node --test test/*.test.mjs",
+    "deploy": "wrangler deploy"
+  }
+}

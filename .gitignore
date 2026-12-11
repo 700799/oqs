@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.dev.vars
+.vercel/
+public/data/
+__pycache__/
+dist/
+build/
+*.egg-info/
