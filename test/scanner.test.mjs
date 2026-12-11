@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import nodeCrypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import dgram from 'node:dgram';
 import netmod from 'node:net';
 import { after, before, describe, it } from 'node:test';
@@ -191,7 +193,11 @@ describe('abuse guards', () => {
     assert.match((await cli('a.example', 'b.example', 'c.example', '--max-adhoc', '2'))[1], /limit is 2/);
     assert.match((await cli('ssh://a.example', 'ike://b.example'))[1], /not enabled/);
     assert.match((await cli('a.example:8080'))[1], /not a standard tls port/);
-    assert.match((await cli('example.gov', '--denylist', 'denylist.txt'))[1] + 'on the deny list', /deny list/);
+    const dir = mkdtempSync(join(tmpdir(), 'qguard-'));
+    writeFileSync(join(dir, 'deny.txt'), 'blocked.example  # asked to be excluded\n');
+    try {
+      assert.deepEqual(await cli('www.blocked.example', '--denylist', join(dir, 'deny.txt')).then(([code, err]) => [code, /on the deny list/.test(err)]), [2, true]);
+    } finally { rmSync(dir, { recursive: true }); }
     assert.match((await cli('localhost'))[1], /public address/);
   });
 });
