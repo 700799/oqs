@@ -1,6 +1,6 @@
 # Publishes the Python package to PyPI. Uses PyPI trusted publishing, so no token is stored.
 # One-time setup on pypi.org: Account > Publishing > add a pending publisher with
-#   project qguard, owner 700799, repository oqs, workflow publish.yml, environment pypi
+#   project qguard, owner 700799, repository qguard, workflow publish.yml, environment pypi
 name: publish
 on:
   release:

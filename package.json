@@ -5,12 +5,21 @@
   "license": "MIT",
   "author": "700799",
   "type": "module",
-  "engines": { "node": ">=22" },
-  "bin": { "qguard": "bin/qguard.mjs" },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "qguard": "bin/qguard.mjs"
+  },
   "scripts": {
     "start": "node bin/serve.mjs",
     "scan": "node bin/qguard.mjs",
     "test": "node --test test/*.test.mjs",
     "deploy": "wrangler deploy"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/700799/qguard.git"
+  },
+  "homepage": "https://github.com/700799/qguard"
 }
