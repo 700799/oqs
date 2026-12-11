@@ -280,3 +280,7 @@ targets.txt            hosts scanned on every GitLab run
 denylist.txt           hosts never scanned
 .gitlab-ci.yml         test + pages jobs
 ```
+
+## Licence
+
+MIT. See `LICENSE`.

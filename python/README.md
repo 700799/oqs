@@ -55,3 +55,7 @@ to scan. Only scan hosts you are entitled to test.
 
 The web page with live scanning lives in the same repository and is written in
 JavaScript; this package is the command line scanner and library.
+
+## Licence
+
+MIT.
