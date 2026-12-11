@@ -185,7 +185,8 @@ export function assess(result) {
     } else if (leaf.key_post_quantum || chain.some((c) => c.signature_post_quantum)) {
       auth = 'partial';
       add(INFO, 'Authentication', 'Partially post-quantum certificate chain',
-        `Leaf key ${str(leaf.key_type)}, signed with ${signedWith}. Some links are still classical.`);
+        `Leaf key ${str(leaf.key_type)}, signed with ${signedWith}. Still classical: ` +
+        `${chain.filter((c) => !linkIsPq(c)).map((c) => describeLink(c, chain)).join('; ')}.`);
     } else {
       auth = 'classical';
       const bits = leaf.key_bits ? ` ${Math.trunc(leaf.key_bits)}-bit` : '';
@@ -513,7 +514,7 @@ function tlsFeatures(result, assessment) {
   const suites = [...suites13, ...suites12];
   const noFs = suites12.filter((c) => !c.forward_secrecy);
   const hasFs = suites13.length > 0 || noFs.length < suites12.length;
-  const [leaf] = readableChain(result);
+  const chain = readableChain(result), [leaf] = chain;
   const strong = suites.filter((c) => c.key_bits >= 256);
   const allStrong = strong.length === suites.length;
   const sha384 = suites.find((c) => c.name.endsWith('SHA384'));
@@ -538,7 +539,7 @@ function tlsFeatures(result, assessment) {
           : 'Every accepted cipher suite provides it.'),
     feature('pq_auth', 'Post-quantum certificate (ML-DSA / SLH-DSA)',
       { pq: YES, partial: PARTIAL, classical: NO }[assessment.authentication] ?? UNKNOWN,
-      leaf ? `${str(leaf.key_type)} key, signed with ${str(leaf.signature_algorithm)}.` : 'Certificate could not be read.'),
+      leaf ? chainSummary(chain) : 'Certificate could not be read.'),
     feature('sym256', '256-bit symmetric encryption', !strong.length ? NO : allStrong ? YES : PARTIAL,
       !strong.length ? 'Not available.'
         : allStrong ? 'All accepted ciphers use 256-bit keys.' : 'Available; 128-bit ciphers are accepted too.'),
@@ -584,4 +585,22 @@ function ikeFeatures({ ike }) {
       !negotiated.encryption ? UNKNOWN : negotiated.encryption_bits >= 256 ? YES : NO,
       negotiated.encryption ? `Negotiated ${str(negotiated.encryption)}.` : 'Nothing negotiated.'),
   ];
+}
+
+/** A certificate resists a quantum forger only when its own key and the signature on it both do. */
+function linkIsPq(cert) {
+  return Boolean(cert.key_post_quantum && cert.signature_post_quantum);
+}
+
+function describeLink(cert, chain) {
+  const role = cert === chain[0] ? 'leaf' : cert.self_signed ? 'root' : 'intermediate';
+  const name = cert.subject_cn ? ` ${str(cert.subject_cn)}` : '';
+  return `${role}${name} (${str(cert.key_type)} key, signed with ${str(cert.signature_algorithm)})`;
+}
+
+/** Every certificate the server sent, one by one: a chain is only as quantum-safe as its weakest link. */
+function chainSummary(chain) {
+  const safe = chain.filter(linkIsPq).length;
+  return `${safe} of ${chain.length} certificate(s) sent are post-quantum: ` +
+    `${chain.map((c) => describeLink(c, chain)).join('; ')}.`;
 }

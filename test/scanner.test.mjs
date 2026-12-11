@@ -403,6 +403,18 @@ describe('grading', () => {
     assert.ok(failed.findings.some((f) => f.severity === 'warn' && /handshake with X25519MLKEM768 failed/.test(f.title)));
     assert.equal(failed.features[0].status, 'partial');
     assert.equal(assess(fake({ ...pq, pqCert: true })).verdict, 'Quantum-safe');
+    // A post-quantum leaf under a classical intermediate is only partly safe, and the report says which link is not.
+    const mixed = fake({ ...pq, pqCert: true });
+    mixed.certificate.chain.push({ subject_cn: 'Old CA', key_type: 'RSA', key_bits: 4096, key_post_quantum: false,
+      signature_algorithm: 'sha384WithRSAEncryption', signature_post_quantum: false, self_signed: false, is_ca: true });
+    const partly = assess(mixed);
+    assert.deepEqual([partly.authentication, partly.grade], ['partial', 'A']);
+    assert.match(partly.findings.find((f) => /Partially post-quantum/.test(f.title)).detail,
+      /Still classical: intermediate Old CA \(RSA key, signed with sha384WithRSAEncryption\)\.$/);
+    const auth = partly.features.find((f) => f.id === 'pq_auth');
+    assert.equal(auth.status, 'partial');
+    assert.match(auth.detail, /^1 of 2 certificate\(s\) sent are post-quantum: leaf x \(ML-DSA-65 key, signed with ML-DSA-65\); intermediate Old CA/);
+    assert.match(a.features.find((f) => f.id === 'pq_auth').detail, /^0 of 1 certificate/);
     assert.equal(assess(fake({ groups: ['x25519'], chosen: 'x25519' })).verdict, 'Not quantum-safe');
     assert.equal(assess(fake({ protocols: ['SSL 3.0'] , suites12: [] })).verdict, 'Insecure today');
   });

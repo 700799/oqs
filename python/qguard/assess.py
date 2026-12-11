@@ -164,8 +164,9 @@ def assess(result):
         elif leaf_pq or any(c["signature_post_quantum"] for c in chain):
             auth = "partial"
             findings.append(_finding(INFO, "Authentication", "Partially post-quantum certificate chain",
-                                     "Leaf key %s, signed with %s. Some links are still classical."
-                                     % (leaf["key_type"], leaf["signature_algorithm"])))
+                                     "Leaf key %s, signed with %s. Still classical: %s."
+                                     % (leaf["key_type"], leaf["signature_algorithm"],
+                                        "; ".join(_describe_link(c, chain) for c in chain if not _link_is_pq(c)))))
         else:
             auth = "classical"
             bits = " %d-bit" % leaf["key_bits"] if leaf.get("key_bits") else ""
@@ -531,8 +532,7 @@ def tls_features(result, assessment):
     leaf = chain[0] if chain else None
     out.append(_feature("pq_auth", "Post-quantum certificate (ML-DSA / SLH-DSA)",
                         {"pq": YES, "partial": PARTIAL, "classical": NO}.get(auth, UNKNOWN),
-                        "%s key, signed with %s." % (leaf["key_type"], leaf["signature_algorithm"]) if leaf
-                        else "Certificate could not be read."))
+                        _chain_summary(chain) if leaf else "Certificate could not be read."))
     strong = [c for c in suites if c["key_bits"] >= 256]
     out.append(_feature("sym256", "256-bit symmetric encryption",
                         (YES if len(strong) == len(suites) else PARTIAL) if strong else NO,
@@ -586,3 +586,20 @@ def ike_features(result, assessment):
                  UNKNOWN if not negotiated.get("encryption") else YES if bits and bits >= 256 else NO,
                  "Negotiated %s." % negotiated["encryption"] if negotiated.get("encryption") else "Nothing negotiated."),
     ]
+
+
+def _link_is_pq(cert):
+    """A certificate resists a quantum forger only when its own key and the signature on it both do."""
+    return bool(cert.get("key_post_quantum") and cert.get("signature_post_quantum"))
+
+
+def _describe_link(cert, chain):
+    role = "leaf" if cert is chain[0] else "root" if cert.get("self_signed") else "intermediate"
+    name = " %s" % cert["subject_cn"] if cert.get("subject_cn") else ""
+    return "%s%s (%s key, signed with %s)" % (role, name, cert.get("key_type"), cert.get("signature_algorithm"))
+
+
+def _chain_summary(chain):
+    """Every certificate the server sent, one by one: a chain is only as quantum-safe as its weakest link."""
+    return "%d of %d certificate(s) sent are post-quantum: %s." % (
+        sum(1 for c in chain if _link_is_pq(c)), len(chain), "; ".join(_describe_link(c, chain) for c in chain))

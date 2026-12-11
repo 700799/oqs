@@ -482,6 +482,20 @@ class GradingTests(unittest.TestCase):
         self.assertEqual((old["pq_kex"], old["tls13"], old["forward_secrecy"], old["sym256"]),
                          ("no", "no", "partial", "no"))
 
+    def test_mixed_certificate_chain(self):
+        """A post-quantum leaf under a classical intermediate is only partly safe, and the report says which link is not."""
+        r = fake_result(groups=(0x11EC, 0x001D), default=0x11EC, pq_cert=True)
+        r["certificate"]["chain"].append({"subject_cn": "Old CA", "key_type": "RSA", "key_bits": 4096,
+                                          "key_post_quantum": False, "signature_algorithm": "sha384WithRSAEncryption",
+                                          "signature_post_quantum": False, "self_signed": False, "is_ca": True})
+        a = assess.assess(r)
+        self.assertEqual((a["authentication"], a["grade"]), ("partial", "A"))
+        detail = next(f["detail"] for f in a["findings"] if "Partially post-quantum" in f["title"])
+        self.assertTrue(detail.endswith("Still classical: intermediate Old CA (RSA key, signed with sha384WithRSAEncryption)."), detail)
+        auth = next(f for f in a["features"] if f["id"] == "pq_auth")
+        self.assertEqual(auth["status"], "partial")
+        self.assertTrue(auth["detail"].startswith("1 of 2 certificate(s) sent are post-quantum: leaf "), auth["detail"])
+
     def test_verdicts(self):
         a = assess.assess(fake_result(groups=(0x11EC, 0x001D), default=0x11EC))
         self.assertEqual((a["verdict"], a["key_exchange"], a["authentication"]),
