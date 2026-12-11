@@ -482,6 +482,28 @@ class GradingTests(unittest.TestCase):
         self.assertEqual((old["pq_kex"], old["tls13"], old["forward_secrecy"], old["sym256"]),
                          ("no", "no", "partial", "no"))
 
+    def test_mlkem_parameter_set(self):
+        def check(**kw):
+            a = assess.assess(fake_result(**kw))
+            return a, {f["id"]: f["status"] for f in a["features"]}, [f["title"] for f in a["findings"]]
+        a, f, titles = check(groups=(0x0200, 0x001D), default=0x0200)
+        self.assertEqual((a["grade"], f["mlkem_level"], f["cnsa2"]), ("B", "partial", "no"))
+        self.assertIn("Only ML-KEM-512 is offered", titles)
+        a, f, titles = check(groups=(0x0200, 0x11EC, 0x001D), default=0x0200)
+        self.assertEqual(a["grade"], "B")
+        self.assertIn("Server prefers ML-KEM-512", titles)
+        a, f, titles = check(groups=(0x11EC, 0x001D), default=0x11EC)
+        self.assertEqual((a["grade"], f["mlkem_level"], f["cnsa2"]), ("A", "yes", "no"))
+        self.assertIn("Key exchange strength: ML-KEM-768 (NIST category 3)", titles)
+        a, f, titles = check(groups=(0x11ED, 0x11EC, 0x001D), default=0x11EC)
+        self.assertEqual((a["grade"], f["cnsa2"]), ("A", "partial"))
+        a, f, titles = check(groups=(0x11ED, 0x001D), default=0x11ED)
+        self.assertEqual((a["grade"], f["cnsa2"]), ("A", "yes"))
+        a, f, titles = check(groups=(0x0202,), default=0x0202)      # pure ML-KEM is noted, not penalised
+        self.assertEqual((a["grade"], f["cnsa2"], f["hybrid"]), ("A", "yes", "no"))
+        a, f, titles = check(groups=(0x001D,), default=0x001D)
+        self.assertEqual((f["mlkem_level"], f["cnsa2"]), ("no", "no"))
+
     def test_mixed_certificate_chain(self):
         """A post-quantum leaf under a classical intermediate is only partly safe, and the report says which link is not."""
         r = fake_result(groups=(0x11EC, 0x001D), default=0x11EC, pq_cert=True)

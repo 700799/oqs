@@ -52,6 +52,9 @@ export function assess(result) {
   const defaultGroup = tls13.selected_pq_first ?? null;
   const defaultPq = PQ_KINDS.includes(tls13.selected_pq_first_kind);
   const pqHandshake = tls13.pq_handshake || {};
+  const best = Math.max(0, ...pqGroups.map((g) => mlkemLevel(g.name)));
+  // ML-KEM-512 as the only or the preferred parameter set holds the grade back.
+  const lowLevel = best === 512 || (defaultPq && mlkemLevel(defaultGroup) === 512);
 
   // ---------------- key exchange ----------------
   let kex;
@@ -81,6 +84,19 @@ export function assess(result) {
       add(INFO, 'Key exchange', 'Pure ML-KEM only, no hybrid',
         'Hybrids keep a classical safety net in case ML-KEM is ever weakened; ' +
         'most guidance (IETF, BSI, ANSSI) currently recommends hybrids.');
+    }
+    if (best === 512) {
+      add(WARN, 'Key exchange', 'Only ML-KEM-512 is offered',
+        'ML-KEM-512 is NIST security category 1, the thinnest margin of the three parameter sets. ' +
+        'NIST recommends ML-KEM-768 as the default and CNSA 2.0 requires ML-KEM-1024.');
+    } else if (lowLevel) {
+      add(WARN, 'Key exchange', 'Server prefers ML-KEM-512',
+        `Stronger groups are supported (${names(pqGroups.filter((g) => mlkemLevel(g.name) > 512))}), but modern clients get ` +
+        `${str(defaultGroup)}, which is NIST security category 1.`);
+    } else {
+      add(INFO, 'Key exchange', `Key exchange strength: ML-KEM-${best} (NIST category ${CATEGORY[best]})`,
+        `Strongest group offered: ${names(pqGroups.filter((g) => mlkemLevel(g.name) === best))}.` +
+        (defaultPq ? ` Modern clients get ${str(defaultGroup)}.` : ''));
     }
     if (pqHandshake.verified === true) {
       add(GOOD, 'Key exchange', `Post-quantum handshake verified with ${str(pqHandshake.group)}`,
@@ -234,7 +250,7 @@ export function assess(result) {
   let grade;
   if (fatal) grade = 'F';
   else if (kex === 'pq') {
-    const clean = modernFloor && defaultPq && !untrusted && pqHandshake.verified !== false;
+    const clean = modernFloor && defaultPq && !untrusted && pqHandshake.verified !== false && !lowLevel;
     grade = clean && auth === 'pq' ? 'A+' : clean ? 'A' : 'B';
   } else grade = protocols['TLS 1.3'] && modernFloor ? 'C' : 'D';
 
@@ -482,6 +498,11 @@ const WHAT = {
     'attacker.',
   hash384: 'Uses SHA-384 for the handshake transcript and key derivation, keeping a wide margin against ' +
     'quantum collision and preimage searches. Required by the CNSA 2.0 profile.',
+  mlkem_level: 'ML-KEM comes in three sizes. ML-KEM-512 is NIST security category 1 (comparable to AES-128), ' +
+    'ML-KEM-768 is category 3 (AES-192) and the recommended default, ML-KEM-1024 is category 5 (AES-256). ' +
+    'Larger sets cost more bytes per handshake and give more margin if lattice attacks improve.',
+  cnsa2: 'CNSA 2.0 is the US profile for national security systems. For key exchange it requires ML-KEM-1024, ' +
+    'together with AES-256 and SHA-384. Most public sites do not need it; ML-KEM-768 is the general recommendation.',
   ssh_pq_kex: 'Agrees the session key with a post-quantum hybrid (ML-KEM-768 or Streamlined NTRU Prime ' +
     'combined with X25519). Protects recorded SSH sessions, including passwords and file ' +
     'transfers, from later quantum decryption.',
@@ -518,6 +539,10 @@ function tlsFeatures(result, assessment) {
   const strong = suites.filter((c) => c.key_bits >= 256);
   const allStrong = strong.length === suites.length;
   const sha384 = suites.find((c) => c.name.endsWith('SHA384'));
+  const best = Math.max(0, ...pq.map((g) => mlkemLevel(g.name)));
+  const chosen = defaultPq ? mlkemLevel(tls13.selected_pq_first) : 0;
+  const low = best === 512 || chosen === 512;
+  const aes256sha384 = suites13.some((c) => c.name === 'TLS_AES_256_GCM_SHA384');
   return [
     feature('pq_kex', 'Post-quantum key exchange (ML-KEM)', !pq.length ? NO : pqHandshake.verified === false ? PARTIAL : YES,
       !pq.length ? 'No ML-KEM group accepted.'
@@ -545,6 +570,15 @@ function tlsFeatures(result, assessment) {
         : allStrong ? 'All accepted ciphers use 256-bit keys.' : 'Available; 128-bit ciphers are accepted too.'),
     feature('hash384', 'SHA-384 handshake hashing', sha384 ? YES : NO,
       sha384 ? `Available (${sha384.name}).` : 'Only SHA-256 based suites.'),
+    feature('mlkem_level', 'ML-KEM security level', !best ? NO : low ? PARTIAL : YES,
+      !best ? 'No ML-KEM group accepted.'
+        : `Strongest offered: ML-KEM-${best} (NIST category ${CATEGORY[best]}).` +
+          (defaultPq ? ` Modern clients get ${str(tls13.selected_pq_first)} (category ${CATEGORY[chosen]}).` : '')),
+    feature('cnsa2', 'CNSA 2.0 key exchange (ML-KEM-1024)', best !== 1024 ? NO : chosen === 1024 && aes256sha384 ? YES : PARTIAL,
+      best !== 1024 ? 'No ML-KEM-1024 group accepted.'
+        : chosen !== 1024 ? `ML-KEM-1024 is accepted, but modern clients get ${str(tls13.selected_pq_first)}.`
+          : aes256sha384 ? 'ML-KEM-1024 is preferred, with AES-256 and SHA-384. Certificates are not part of this line.'
+            : 'ML-KEM-1024 is preferred, but TLS_AES_256_GCM_SHA384 is not accepted.'),
   ];
 }
 
@@ -603,4 +637,12 @@ function chainSummary(chain) {
   const safe = chain.filter(linkIsPq).length;
   return `${safe} of ${chain.length} certificate(s) sent are post-quantum: ` +
     `${chain.map((c) => describeLink(c, chain)).join('; ')}.`;
+}
+
+const CATEGORY = { 512: 1, 768: 3, 1024: 5 };
+
+/** The ML-KEM parameter set inside a TLS group name, or 0 when it has none. */
+function mlkemLevel(name) {
+  const found = /MLKEM(512|768|1024)/i.exec(String(name ?? ''));
+  return found ? Number(found[1]) : 0;
 }

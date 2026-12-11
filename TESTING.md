@@ -7,8 +7,8 @@ Last full run: 2026-12-11, Node 22.23.5 and Python 3 with OpenSSL 3.5.9 and `cry
 
 | Suite | File | Tests | Result | Time |
 |---|---|---|---|---|
-| JavaScript | `test/scanner.test.mjs` | 36 in 8 groups | 36 pass, 0 fail, 0 skipped | about 6 s |
-| Python | `python/tests/test_qguard.py` | 33 in 6 classes | 33 pass, 0 fail, 0 skipped | about 13 s |
+| JavaScript | `test/scanner.test.mjs` | 37 in 8 groups | 37 pass, 0 fail, 0 skipped | about 6 s |
+| Python | `python/tests/test_qguard.py` | 34 in 6 classes | 34 pass, 0 fail, 0 skipped | about 13 s |
 
 ```sh
 npm test                                              # JavaScript
@@ -214,7 +214,7 @@ Proof-of-work difficulty is lowered to 8 bits so the test can solve it.
 | applies the target policy | Disabled protocol; non-standard port; deny-listed host (403); unparseable target (400); 9000-character target (400); `PUT` (405); scanner reporting a private address; IKE on a platform without UDP |
 | rate limits each visitor | Seven requests from one address: five handled, the sixth and seventh get 429 |
 
-### 3.7 `grading` (2 tests)
+### 3.7 `grading` (3 tests)
 
 Results are built by hand, so these run without a network.
 
@@ -234,6 +234,18 @@ Results are built by hand, so these run without a network.
 | TLS 1.2 only | D |
 | NULL cipher accepted | F |
 | SSL 3.0 on | F |
+
+`weighs the ML-KEM parameter set`:
+
+| Input | Grade | `mlkem_level` | `cnsa2` |
+|---|---|---|---|
+| ML-KEM-512 only | B, warning "Only ML-KEM-512 is offered" | partial | no |
+| ML-KEM-512 preferred, 768 also offered | B, warning "Server prefers ML-KEM-512" | partial | no |
+| X25519MLKEM768 preferred | A | yes | no |
+| ML-KEM-1024 offered, 768 preferred | A | yes | partial |
+| SecP384r1MLKEM1024 preferred, AES-256 with SHA-384 | A | yes | yes |
+| Pure MLKEM1024 only | A, noted as "Pure ML-KEM only, no hybrid" | yes | yes |
+| Classical only | C | no | no |
 
 `builds the feature checklist and verdicts`: status of `pq_kex`, `hybrid`, `pq_default`, `tls13`,
 `pq_auth`; every feature has a name, an explanation and a detail; the four verdict strings
@@ -266,7 +278,7 @@ classical link and counts "1 of 2 certificate(s) sent are post-quantum".
 | `AbuseGuardTests` (4) | `public_address`, `private_targets_refused`, `denylist`, `cli_limits` | `cli_limits` also checks that nothing is written when every target is refused |
 | `SSHTests` (3) | `modern_server`, `classical_and_weak`, `ssh1_and_not_ssh` | Adds: RC4 (`arcfour`) gives F even with a post-quantum key exchange; classical-only modern server gives C |
 | `IKETests` (5) | `mlkem_gateway`, `classical_gateway`, `weak_gateway`, `ikev1_and_silence`, `cli_requires_opt_in` | Same cases as JavaScript |
-| `GradingTests` (5) | `grades`, `post_quantum_handshake_result`, `feature_checklist`, `mixed_certificate_chain`, `verdicts` | Adds: draft Kyber only gives C; TLS 1.1 with classical only gives D; pure ML-KEM is `pq_kex` yes and `hybrid` no; a TLS 1.2 server with one non-forward-secret AES-128 suite is `forward_secrecy` partial and `sym256` no |
+| `GradingTests` (6) | `grades`, `post_quantum_handshake_result`, `feature_checklist`, `mlkem_parameter_set`, `mixed_certificate_chain`, `verdicts` | Adds: draft Kyber only gives C; TLS 1.1 with classical only gives D; pure ML-KEM is `pq_kex` yes and `hybrid` no; a TLS 1.2 server with one non-forward-secret AES-128 suite is `forward_secrecy` partial and `sym256` no |
 | `LoopbackTests` (10) | `default_server`, `post_quantum_handshake`, `classical_only_server`, `tls12_only_server`, `tls13_only_server`, `legacy_server`, `smtp_starttls`, `smtp_without_starttls`, `not_tls`, `closed_port` | See below |
 
 Differences that matter:

@@ -208,7 +208,7 @@ of them.
 | --- | --- |
 | A+ | Post-quantum key exchange by default and a post-quantum certificate chain |
 | A | Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers |
-| B | Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, or a post-quantum handshake that fails hold it back |
+| B | Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, ML-KEM-512 as the only or preferred parameter set, or a post-quantum handshake that fails hold it back |
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
 | F | Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers |
@@ -216,6 +216,12 @@ of them.
 A classical certificate does not cost a grade below A+: public CAs do not issue
 ML-DSA certificates yet, and forged authentication cannot be applied
 retroactively to recorded traffic the way broken key exchange can.
+
+The checklist also reports the ML-KEM security level (512 is NIST category 1,
+768 is category 3, 1024 is category 5) and whether the key exchange meets
+CNSA 2.0 (ML-KEM-1024 preferred, with AES-256 and SHA-384). Pure ML-KEM without
+a hybrid is noted but not penalised, because CNSA 2.0 permits it. Each
+certificate the server sends is listed as post-quantum or classical.
 
 ### Limits
 

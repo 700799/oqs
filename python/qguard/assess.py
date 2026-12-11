@@ -17,6 +17,7 @@ Grading scale (documented in README.md and on the site):
       NULL/export/anonymous cipher suites.
 """
 
+import re
 from datetime import datetime, timezone
 
 GOOD, INFO, WARN, BAD = "good", "info", "warn", "bad"
@@ -37,6 +38,10 @@ def assess(result):
     default_group = tls13.get("selected_pq_first")
     default_kind = tls13.get("selected_pq_first_kind")
     pq_handshake = tls13.get("pq_handshake") or {}
+    pq_names = [g["name"] for g in pq_groups]
+    best = max([0] + [_mlkem_level(g) for g in pq_names])
+    # ML-KEM-512 as the only or the preferred parameter set holds the grade back.
+    low_level = best == 512 or (default_kind in ("pq-hybrid", "pq") and _mlkem_level(default_group) == 512)
 
     # ---------------- key exchange ----------------
     if pq_groups:
@@ -76,6 +81,23 @@ def assess(result):
                                      "The server names this group, but the key exchange could not be completed (%s) "
                                      "while a classical handshake worked. Clients offering ML-KEM may fail to "
                                      "connect or fall back." % pq_handshake.get("error")))
+        strongest = ", ".join(g for g in pq_names if _mlkem_level(g) == best)
+        if best == 512:
+            findings.append(_finding(WARN, "Key exchange", "Only ML-KEM-512 is offered",
+                                     "ML-KEM-512 is NIST security category 1, the thinnest margin of the three "
+                                     "parameter sets. NIST recommends ML-KEM-768 as the default and CNSA 2.0 "
+                                     "requires ML-KEM-1024."))
+        elif low_level:
+            findings.append(_finding(WARN, "Key exchange", "Server prefers ML-KEM-512",
+                                     "Stronger groups are supported (%s), but modern clients get %s, which is NIST "
+                                     "security category 1."
+                                     % (", ".join(g for g in pq_names if _mlkem_level(g) > 512), default_group)))
+        else:
+            findings.append(_finding(INFO, "Key exchange",
+                                     "Key exchange strength: ML-KEM-%d (NIST category %d)" % (best, CATEGORY[best]),
+                                     "Strongest group offered: %s.%s" % (
+                                         strongest, " Modern clients get %s." % default_group
+                                         if default_kind in ("pq-hybrid", "pq") else "")))
     elif draft_groups:
         kex = "pq-draft"
         findings.append(_finding(WARN, "Key exchange", "Only obsolete draft Kyber is offered",
@@ -211,7 +233,7 @@ def assess(result):
     elif kex == "pq":
         default_pq = default_kind in ("pq-hybrid", "pq")
         clean = (modern_floor and default_pq and cert.get("trusted") is not False
-                 and pq_handshake.get("verified") is not False)
+                 and pq_handshake.get("verified") is not False and not low_level)
         if clean and auth == "pq":
             grade = "A+"
         elif clean:
@@ -469,6 +491,12 @@ WHAT = {
               "attacker.",
     "hash384": "Uses SHA-384 for the handshake transcript and key derivation, keeping a wide margin against "
                "quantum collision and preimage searches. Required by the CNSA 2.0 profile.",
+    "mlkem_level": "ML-KEM comes in three sizes. ML-KEM-512 is NIST security category 1 (comparable to AES-128), "
+                   "ML-KEM-768 is category 3 (AES-192) and the recommended default, ML-KEM-1024 is category 5 (AES-256). "
+                   "Larger sets cost more bytes per handshake and give more margin if lattice attacks improve.",
+    "cnsa2": "CNSA 2.0 is the US profile for national security systems. For key exchange it requires ML-KEM-1024, "
+             "together with AES-256 and SHA-384. Most public sites do not need it; ML-KEM-768 is the general "
+             "recommendation.",
     "ssh_pq_kex": "Agrees the session key with a post-quantum hybrid (ML-KEM-768 or Streamlined NTRU Prime "
                   "combined with X25519). Protects recorded SSH sessions, including passwords and file "
                   "transfers, from later quantum decryption.",
@@ -541,6 +569,22 @@ def tls_features(result, assessment):
     sha384 = [c["name"] for c in suites if c["name"].endswith("SHA384")]
     out.append(_feature("hash384", "SHA-384 handshake hashing", YES if sha384 else NO,
                         "Available (%s)." % sha384[0] if sha384 else "Only SHA-256 based suites."))
+    best = max([0] + [_mlkem_level(g) for g in pq])
+    chosen = _mlkem_level(tls13.get("selected_pq_first")) if default_pq else 0
+    out.append(_feature("mlkem_level", "ML-KEM security level",
+                        NO if not best else PARTIAL if 512 in (best, chosen) else YES,
+                        "No ML-KEM group accepted." if not best
+                        else "Strongest offered: ML-KEM-%d (NIST category %d).%s" % (
+                            best, CATEGORY[best], " Modern clients get %s (category %d)."
+                            % (tls13.get("selected_pq_first"), CATEGORY[chosen]) if default_pq else "")))
+    aes256sha384 = any(c["name"] == "TLS_AES_256_GCM_SHA384" for c in suites13)
+    out.append(_feature("cnsa2", "CNSA 2.0 key exchange (ML-KEM-1024)",
+                        NO if best != 1024 else YES if chosen == 1024 and aes256sha384 else PARTIAL,
+                        "No ML-KEM-1024 group accepted." if best != 1024
+                        else "ML-KEM-1024 is accepted, but modern clients get %s." % tls13.get("selected_pq_first")
+                        if chosen != 1024
+                        else "ML-KEM-1024 is preferred, with AES-256 and SHA-384. Certificates are not part of this line."
+                        if aes256sha384 else "ML-KEM-1024 is preferred, but TLS_AES_256_GCM_SHA384 is not accepted."))
     return out
 
 
@@ -603,3 +647,12 @@ def _chain_summary(chain):
     """Every certificate the server sent, one by one: a chain is only as quantum-safe as its weakest link."""
     return "%d of %d certificate(s) sent are post-quantum: %s." % (
         sum(1 for c in chain if _link_is_pq(c)), len(chain), "; ".join(_describe_link(c, chain) for c in chain))
+
+
+CATEGORY = {512: 1, 768: 3, 1024: 5}
+
+
+def _mlkem_level(name):
+    """The ML-KEM parameter set inside a TLS group name, or 0 when it has none."""
+    found = re.search(r"MLKEM(512|768|1024)", str(name or ""), re.I)
+    return int(found.group(1)) if found else 0

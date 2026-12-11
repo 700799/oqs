@@ -357,7 +357,7 @@ describe('web api', () => {
 });
 
 describe('grading', () => {
-  const GROUPS = { X25519MLKEM768: 'pq-hybrid', x25519: 'classical' };
+  const GROUPS = { X25519MLKEM768: 'pq-hybrid', SecP384r1MLKEM1024: 'pq-hybrid', MLKEM512: 'pq', MLKEM1024: 'pq', x25519: 'classical' };
   function fake({ groups = [], chosen = null, protocols = ['TLS 1.2', 'TLS 1.3'], suites12 = [0xc030], pqCert = false, trusted = true, handshake = null } = {}) {
     const has13 = protocols.includes('TLS 1.3');
     return {
@@ -388,6 +388,31 @@ describe('grading', () => {
     assert.equal(grade({ protocols: ['TLS 1.2'] }), 'D');
     assert.equal(grade({ ...pq, suites12: [0xc030, 0x0002] }), 'F');   // NULL cipher
     assert.equal(grade({ protocols: ['SSL 3.0', 'TLS 1.2'] }), 'F');
+  });
+
+  it('weighs the ML-KEM parameter set', () => {
+    const check = (options) => { const a = assess(fake(options)); return { a, f: Object.fromEntries(a.features.map((x) => [x.id, x])) }; };
+    let { a, f } = check({ groups: ['MLKEM512', 'x25519'], chosen: 'MLKEM512' });
+    assert.equal(a.grade, 'B');
+    assert.ok(a.findings.some((x) => x.severity === 'warn' && x.title === 'Only ML-KEM-512 is offered'));
+    assert.deepEqual([f.mlkem_level.status, f.cnsa2.status], ['partial', 'no']);
+    ({ a, f } = check({ groups: ['MLKEM512', 'X25519MLKEM768', 'x25519'], chosen: 'MLKEM512' }));
+    assert.equal(a.grade, 'B');
+    assert.ok(a.findings.some((x) => x.title === 'Server prefers ML-KEM-512' && /X25519MLKEM768/.test(x.detail)));
+    ({ a, f } = check(pq));
+    assert.equal(a.grade, 'A');
+    assert.ok(a.findings.some((x) => x.severity === 'info' && x.title === 'Key exchange strength: ML-KEM-768 (NIST category 3)'));
+    assert.deepEqual([f.mlkem_level.status, f.cnsa2.status], ['yes', 'no']);
+    assert.match(f.mlkem_level.detail, /Strongest offered: ML-KEM-768 \(NIST category 3\)\. Modern clients get X25519MLKEM768 \(category 3\)\./);
+    ({ a, f } = check({ groups: ['SecP384r1MLKEM1024', 'X25519MLKEM768', 'x25519'], chosen: 'X25519MLKEM768' }));
+    assert.deepEqual([a.grade, f.mlkem_level.status, f.cnsa2.status], ['A', 'yes', 'partial']);
+    ({ a, f } = check({ groups: ['SecP384r1MLKEM1024', 'x25519'], chosen: 'SecP384r1MLKEM1024' }));
+    assert.deepEqual([a.grade, f.cnsa2.status], ['A', 'yes']);
+    ({ a, f } = check({ groups: ['MLKEM1024'], chosen: 'MLKEM1024' }));          // pure ML-KEM is noted, not penalised
+    assert.deepEqual([a.grade, f.cnsa2.status, f.hybrid.status], ['A', 'yes', 'no']);
+    assert.ok(a.findings.some((x) => x.severity === 'info' && x.title === 'Pure ML-KEM only, no hybrid'));
+    ({ f } = check({ groups: ['x25519'], chosen: 'x25519' }));
+    assert.deepEqual([f.mlkem_level.status, f.cnsa2.status], ['no', 'no']);
   });
 
   it('builds the feature checklist and verdicts', () => {
