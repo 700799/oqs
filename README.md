@@ -223,6 +223,15 @@ CNSA 2.0 (ML-KEM-1024 preferred, with AES-256 and SHA-384). Pure ML-KEM without
 a hybrid is noted but not penalised, because CNSA 2.0 permits it. Each
 certificate the server sends is listed as post-quantum or classical.
 
+### Notebook
+
+`notebooks/qguard_tour.ipynb` walks through every component: a scan with the
+Python package, the verified handshake, the three ML-KEM parameter sets side by
+side, local TLS, STARTTLS, SSH and IKEv2 servers, the JavaScript scanner, the
+ML-KEM implementation against NIST vectors and against Python, and the web API
+with its abuse controls. Open it from a checkout with Jupyter; it needs
+`cryptography`, `ipykernel` and Node 22+.
+
 ### Limits
 
 * HTTP/3 is reported when advertised but QUIC is not probed.

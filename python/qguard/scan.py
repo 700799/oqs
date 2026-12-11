@@ -90,7 +90,14 @@ def is_public_address(addr):
     mapped = getattr(ip, "ipv4_mapped", None)
     if mapped is not None:
         ip = mapped
+    elif ip.version == 6 and any(ip in net for net in _TRANSLATED):
+        return False
     return ip.is_global and not ip.is_multicast
+
+
+# IPv6 ranges that carry an IPv4 address inside them and so can reach private IPv4 hosts through a
+# translator: NAT64 (well-known and local-use prefixes), 6to4 and Teredo.
+_TRANSLATED = [ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")]
 
 
 PROTOCOL_PORTS = {"tls": ALLOWED_PORTS, "ssh": frozenset([22, 2222]), "ike": frozenset([500, 4500])}

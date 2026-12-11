@@ -15,6 +15,9 @@ npm test                                              # JavaScript
 cd python && python3 -m unittest discover -s tests -v # Python
 ```
 
+A third check, `notebooks/qguard_tour.ipynb`, runs all components together and is executed in CI;
+it does contact one public host.
+
 Neither suite touches the internet. Everything that needs a server starts one on `127.0.0.1`.
 
 ## Contents
