@@ -74,7 +74,7 @@
         <dl class="grades">
           <dt><span class="grade g-Ap">A+</span></dt><dd>Post-quantum key exchange by default and a post-quantum certificate chain.</dd>
           <dt><span class="grade g-A">A</span></dt><dd>Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers.</dd>
-          <dt><span class="grade g-B">B</span></dt><dd>Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, or a classical server preference hold it back.</dd>
+          <dt><span class="grade g-B">B</span></dt><dd>Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, or a post-quantum handshake that fails hold it back.</dd>
           <dt><span class="grade g-C">C</span></dt><dd>No post-quantum key exchange; otherwise modern TLS 1.3.</dd>
           <dt><span class="grade g-D">D</span></dt><dd>No post-quantum key exchange and a dated setup (no TLS 1.3, TLS 1.0/1.1, weak ciphers).</dd>
           <dt><span class="grade g-F">F</span></dt><dd>Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers.</dd>
@@ -129,8 +129,13 @@
       server that supports one replies with a HelloRetryRequest naming it, which reveals ML-KEM support
       without completing a handshake. Groups and cipher suites are enumerated by offering everything and
       striking each winner. TLS 1.2 curves, DH sizes and signatures come from the plaintext
-      ServerKeyExchange. One real TLS 1.3 key exchange decrypts the certificate chain, and one
-      <code>HEAD /</code> request reads the server headers.</p>
+      ServerKeyExchange. One <code>HEAD /</code> request reads the server headers.</p>
+    <p><strong>Verified, not just advertised.</strong> When a server offers an ML-KEM group, the scanner
+      then completes a real key exchange with it: it generates an ML-KEM key pair, sends the public key,
+      decapsulates the server's ciphertext and decrypts the server's reply. That only works if both sides
+      derived the same secret, so the result says "verified". If that handshake fails while a classical
+      one works, the grade is capped at B. The same handshake reads the certificate chain, which TLS 1.3
+      sends encrypted.</p>
     <p><strong>Other protocols.</strong> Prefix the host to choose one:
       <code>smtp://</code>, <code>imap://</code>, <code>pop3://</code>, <code>ftp://</code> and <code>ldap://</code>
       upgrade with STARTTLS and then run the same TLS checks. <code>ssh://</code> reads the algorithm list an SSH

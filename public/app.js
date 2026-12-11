@@ -61,6 +61,13 @@
     return r.assessment.key_exchange === "pq" ? "pq" : "classical";
   }
 
+  function pqHandshakeText(p) {
+    if (!p) return null;
+    if (p.verified === true) return "Verified: completed a real ML-KEM key exchange with " + p.group;
+    if (p.verified === false) return "Failed with " + p.group + ": " + (p.error || "unknown error");
+    return "Could not be tested (" + (p.error || "no handshake completed") + ")";
+  }
+
   function cipherRows(list) {
     return list.map(function (c) {
       var notes = c.weak.length ? tag(c.weak.join(", "), "bad") : (c.forward_secrecy ? "" : tag("no forward secrecy", "warn"));
@@ -113,7 +120,8 @@
       body.appendChild(kv([
         ["Chosen when PQ is listed first", r.tls13.selected_pq_first],
         ["Chosen when classical is listed first", r.tls13.selected_classical_first],
-        ["Server enforces PQ preference", r.tls13.selected_classical_first ? (r.tls13.pq_enforced ? "Yes" : "No") : null]
+        ["Server enforces PQ preference", r.tls13.selected_classical_first ? (r.tls13.pq_enforced ? "Yes" : "No") : null],
+        ["Post-quantum handshake", pqHandshakeText(r.tls13.pq_handshake)]
       ]));
       body.appendChild(table(["Group", "Code point", "Type", "Notes"], sup.map(function (g) {
         return [{ mono: g.name }, { mono: g.id }, tag(KIND_LABEL[g.kind], KIND_CLASS[g.kind]), g.note];

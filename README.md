@@ -47,7 +47,7 @@ npx wrangler deploy
   connections to Cloudflare's own IP ranges, and a large share of websites sit
   behind them. Such scans end with a clear error message.
 * **CPU time.** The free plan allows 10 ms of CPU per request. A scan measured
-  about 17 ms on a development machine (waiting on the network does not
+  about 35 ms on a development machine (waiting on the network does not
   count), so expect to need the paid plan.
 * **50 connections per request** on the free plan. The scanner keeps to 40 by
   listing the server's ten preferred TLS 1.2 cipher suites and then checking
@@ -137,7 +137,8 @@ protocol and deny-list rules, plus at most 10 ad hoc hosts per run
 | Group preference | Post-quantum listed first (what browsers send), then classical listed first (does the server enforce PQ?) |
 | Cipher suites | Offer all, strike the winner, repeat, for TLS 1.3 and for the highest older version |
 | TLS 1.2 key exchange | Curve, DH prime size and signature scheme from the plaintext ServerKeyExchange |
-| Certificate | A real TLS 1.3 key exchange (WebCrypto) decrypts the chain; key type, signature algorithm (ML-DSA, SLH-DSA and composite OIDs recognised), validity, host name. Chain trust is verified on Node only |
+| Post-quantum handshake | When an ML-KEM group is offered, the scanner completes a real key exchange with it (ML-KEM key generation and decapsulation, FIPS 203) and decrypts the server's reply, which proves both sides derived the same secret. Reported as verified, failed, or not testable. Covers `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` and pure ML-KEM |
+| Certificate | The same handshake (or a classical X25519/P-256 one) decrypts the chain; key type, signature algorithm (ML-DSA, SLH-DSA and composite OIDs recognised), validity, host name. Chain trust is verified on Node only |
 | Serving stack | `HEAD /`: Server/Via headers, CDN fingerprints, HSTS, ALPN, HTTP/3 advertisement |
 
 ### SSH
@@ -169,8 +170,18 @@ wrapped in `tls-crypt`) cannot be checked from outside.
 SSH and IKE use the same grades: A needs a post-quantum key exchange and no
 weak algorithms, C is clean but classical, D is classical with weak algorithms.
 
-Because the TLS group probes never complete a handshake, ML-KEM detection does not
-depend on the TLS library of the machine running the scanner.
+ML-KEM detection and verification do not depend on the TLS library of the
+machine running the scanner. The JavaScript scanner carries its own ML-KEM
+(`src/mlkem.js`) and SHA-3 (`src/sha3.js`), because Node 22 and Cloudflare
+Workers provide neither; the tests check them against NIST's ACVP vectors
+(`test/vectors/mlkem-acvp.json`) and against the platform's SHA-3. The Python
+package uses ML-KEM from the `cryptography` library and skips verification on
+versions that lack it. This ML-KEM code is not constant-time, which is
+acceptable here only because every key is made for one scan of a public server
+and then discarded; do not reuse it to protect real secrets.
+
+IKEv2 is different: ML-KEM there is detected from the gateway's answer but not
+completed, because finishing it needs the encrypted follow-up exchange.
 
 ### Quantum-safe feature checklist
 
@@ -197,7 +208,7 @@ of them.
 | --- | --- |
 | A+ | Post-quantum key exchange by default and a post-quantum certificate chain |
 | A | Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers |
-| B | Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, or a classical server preference hold it back |
+| B | Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, or a post-quantum handshake that fails hold it back |
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
 | F | Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers |
@@ -259,7 +270,9 @@ The version is `__version__` in `python/qguard/__init__.py`. Tests:
 ```
 src/scan.js            probe orchestration per host, target and address policy
 src/tlsprobe.js        ClientHello builder and server-flight parser
-src/tls13.js           TLS 1.3 key exchange in WebCrypto, to read the certificate
+src/tls13.js           real TLS 1.3 key exchange (classical and ML-KEM groups)
+src/mlkem.js           ML-KEM-512/768/1024 (FIPS 203), checked against NIST vectors
+src/sha3.js            SHA-3 and SHAKE (FIPS 202), needed by ML-KEM
 src/x509.js            certificate parsing
 src/starttls.js        SMTP/IMAP/POP3/FTP/LDAP upgrade preambles
 src/sshprobe.js        SSH banner and KEXINIT reader

@@ -10,7 +10,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-from . import assess, certinfo, ikeprobe, registry, sshprobe, starttls
+from . import assess, certinfo, ikeprobe, registry, sshprobe, starttls, tls13 as tls13mod
 from .tlsprobe import build_client_hello, probe
 
 ALL_GROUPS = list(registry.GROUPS)
@@ -255,6 +255,21 @@ class Scanner:
         info["curves"] = [registry.group_name(g) for g in registry.TLS12_CURVES if g in found]
         return info, certs
 
+    def pq_handshake(self, info):
+        """Complete a real handshake with the server's post-quantum group, which
+        proves the lattice key exchange works and is not merely advertised.
+        Returns ({"group", "verified", "error"} or None, certificates)."""
+        able = [g for g in info["groups"] if g["supported"] and int(g["id"], 16) in tls13mod.SUPPORTED]
+        if not able:
+            return None, []
+        target = next((g for g in able if g["name"] == info["selected_pq_first"]), able[0])
+        try:
+            got = tls13mod.handshake(self.address, self.port, self.host, int(target["id"], 16),
+                                     self.timeout, prelude=self._prelude)
+            return {"group": target["name"], "verified": True, "error": None}, got["certs"]
+        except (OSError, ValueError, starttls.StartTLSError) as exc:
+            return {"group": target["name"], "verified": False, "error": str(exc) or type(exc).__name__}, []
+
     def _wrap(self, context, alpn):
         context.set_alpn_protocols(alpn)
         sock = socket.create_connection((self.address, self.port), timeout=self.timeout)
@@ -407,6 +422,15 @@ class Scanner:
             result["tls12"] = None
 
         conn, cert, ders = self.full_handshake()
+        if result["tls13"]:
+            pq, pq_certs = self.pq_handshake(result["tls13"])
+            if pq and pq["verified"]:
+                conn["group"] = pq["group"]
+                ders = ders or pq_certs
+            elif pq and conn.get("error"):
+                # Neither handshake worked, so the failure says nothing about ML-KEM in particular.
+                pq["verified"] = None
+            result["tls13"]["pq_handshake"] = pq
         cert["chain"] = certinfo.describe_chain(ders or certs)
         cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
         result["connection"] = conn

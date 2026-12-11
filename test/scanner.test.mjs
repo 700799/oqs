@@ -1,6 +1,8 @@
 // Unit and loopback integration tests. Run: npm test
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import nodeCrypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import dgram from 'node:dgram';
 import netmod from 'node:net';
 import { after, before, describe, it } from 'node:test';
@@ -14,6 +16,10 @@ import * as x509 from '../src/x509.js';
 import { Reader, hex } from '../src/bytes.js';
 import { assess } from '../src/assess.js';
 import { buildClientHello, parseServerHello, newResult, HRR_RANDOM } from '../src/tlsprobe.js';
+import * as mlkem from '../src/mlkem.js';
+import * as sha3 from '../src/sha3.js';
+import { fetchCertificates } from '../src/tls13.js';
+import { fromHex } from '../src/bytes.js';
 import { denied, fingerprintStack, isPublicAddress, parseTarget, scan, targetKey } from '../src/scan.js';
 import { ikeServer, makeCert, sshServer, tlsServer } from './helpers.mjs';
 
@@ -100,6 +106,62 @@ describe('parsing', () => {
     assert.ok(x509.nameMatches('localhost', cert) && !x509.nameMatches('other.example', cert));
     assert.ok(x509.nameMatches('a.example.com', { san: ['*.example.com'] }));
     assert.ok(!x509.nameMatches('a.b.example.com', { san: ['*.example.com'] }));
+  });
+});
+
+describe('ml-kem (FIPS 203)', () => {
+  const vectors = JSON.parse(readFileSync(new URL('./vectors/mlkem-acvp.json', import.meta.url), 'utf8'));
+  const sha256 = (bytes) => nodeCrypto.createHash('sha256').update(bytes).digest('hex');
+
+  it('computes SHA-3 and SHAKE like the platform does', () => {
+    for (const length of [0, 1, 71, 72, 73, 135, 136, 137, 167, 168, 169, 500]) {
+      const data = nodeCrypto.randomBytes(length), ref = (name, options) => nodeCrypto.createHash(name, options).update(data).digest('hex');
+      assert.equal(hex(sha3.sha3_256(data)), ref('sha3-256'), `sha3-256 of ${length} bytes`);
+      assert.equal(hex(sha3.sha3_512(data)), ref('sha3-512'), `sha3-512 of ${length} bytes`);
+      assert.equal(hex(sha3.shake256(data, 300)), ref('shake256', { outputLength: 300 }), `shake256 of ${length} bytes`);
+      const xof = sha3.shake128(data);                       // squeezed in pieces
+      assert.equal(hex(xof.squeeze(3)) + hex(xof.squeeze(400)), ref('shake128', { outputLength: 403 }), `shake128 of ${length} bytes`);
+    }
+  });
+
+  it('matches the NIST key generation vectors', () => {
+    assert.equal(vectors.keygen.length, 9);
+    for (const v of vectors.keygen) {
+      const pair = mlkem.keygenFromSeed(v.level, fromHex(v.d), fromHex(v.z));
+      assert.equal(sha256(pair.publicKey), v.publicKeySha256, `ML-KEM-${v.level} public key`);
+      assert.equal(sha256(pair.privateKey), v.privateKeySha256, `ML-KEM-${v.level} private key`);
+    }
+  });
+
+  it('matches the NIST encapsulation vectors', () => {
+    assert.equal(vectors.encapsulate.length, 6);
+    for (const v of vectors.encapsulate) {
+      const out = mlkem.encapsulateWith(v.level, fromHex(v.publicKey), fromHex(v.m));
+      assert.equal(hex(out.sharedSecret), v.sharedSecret.toLowerCase());
+      assert.equal(sha256(out.ciphertext), v.ciphertextSha256);
+    }
+  });
+
+  it('matches the NIST decapsulation vectors, including rejected ciphertexts', () => {
+    assert.equal(vectors.decapsulate.filter((v) => v.rejected).length, 6);
+    assert.equal(vectors.decapsulate.filter((v) => !v.rejected).length, 6);
+    for (const v of vectors.decapsulate) {
+      assert.equal(hex(mlkem.decapsulate(v.level, fromHex(v.privateKey), fromHex(v.ciphertext))), v.sharedSecret.toLowerCase(), `ML-KEM-${v.level}`);
+    }
+  });
+
+  it('round-trips fresh keys and rejects tampering', () => {
+    for (const level of [512, 768, 1024]) {
+      const pair = mlkem.keygen(level), size = mlkem.sizes(level);
+      assert.deepEqual([pair.publicKey.length, pair.privateKey.length], [size.publicKey, size.privateKey]);
+      const sent = mlkem.encapsulate(level, pair.publicKey);
+      assert.equal(sent.ciphertext.length, size.ciphertext);
+      assert.equal(hex(mlkem.decapsulate(level, pair.privateKey, sent.ciphertext)), hex(sent.sharedSecret));
+      const tampered = sent.ciphertext.slice();
+      tampered[5] ^= 1;
+      assert.notEqual(hex(mlkem.decapsulate(level, pair.privateKey, tampered)), hex(sent.sharedSecret));
+      assert.throws(() => mlkem.decapsulate(level, pair.privateKey, sent.ciphertext.subarray(1)), /wrong length/);
+    }
   });
 });
 
@@ -290,13 +352,13 @@ describe('web api', () => {
 
 describe('grading', () => {
   const GROUPS = { X25519MLKEM768: 'pq-hybrid', x25519: 'classical' };
-  function fake({ groups = [], chosen = null, protocols = ['TLS 1.2', 'TLS 1.3'], suites12 = [0xc030], pqCert = false, trusted = true } = {}) {
+  function fake({ groups = [], chosen = null, protocols = ['TLS 1.2', 'TLS 1.3'], suites12 = [0xc030], pqCert = false, trusted = true, handshake = null } = {}) {
     const has13 = protocols.includes('TLS 1.3');
     return {
       protocols: ['SSL 3.0', 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3'].map((id) => ({ id, supported: protocols.includes(id), detail: '' })),
       tls13: has13 ? { groups: groups.map((name) => ({ id: '0x0000', name, kind: GROUPS[name], note: '', supported: true })),
         selected_pq_first: chosen, selected_pq_first_kind: chosen ? GROUPS[chosen] : null, selected_classical_first: chosen,
-        pq_enforced: chosen ? GROUPS[chosen] !== 'classical' : false, ciphers: [registry.describeCipher(0x1302)] } : null,
+        pq_enforced: chosen ? GROUPS[chosen] !== 'classical' : false, ciphers: [registry.describeCipher(0x1302)], pq_handshake: handshake } : null,
       tls12: suites12.length ? { version: 'TLS 1.2', ciphers: suites12.map(registry.describeCipher), curves: ['x25519'], default_curve: 'x25519', dh_bits: null, kex_signature: null } : null,
       certificate: { trusted, trust_error: trusted === false ? 'self-signed certificate' : null, chain: [{ subject_cn: 'x', key_type: pqCert ? 'ML-DSA-65' : 'RSA', key_bits: 2048,
         key_post_quantum: pqCert, signature_algorithm: pqCert ? 'ML-DSA-65' : 'sha256WithRSAEncryption', signature_post_quantum: pqCert,
@@ -312,6 +374,8 @@ describe('grading', () => {
     assert.equal(grade(pq), 'A');
     assert.equal(grade({ ...pq, trusted: null }), 'A');            // chain not verified on this platform: no penalty
     assert.equal(grade({ ...pq, trusted: false }), 'B');
+    assert.equal(grade({ ...pq, handshake: { group: 'X25519MLKEM768', verified: false, error: 'alert: handshake_failure' } }), 'B');
+    assert.equal(grade({ ...pq, handshake: { group: 'X25519MLKEM768', verified: null, error: 'timeout' } }), 'A');   // could not be tested
     assert.equal(grade({ ...pq, protocols: ['TLS 1.0', 'TLS 1.2', 'TLS 1.3'] }), 'B');
     assert.equal(grade({ groups: ['X25519MLKEM768', 'x25519'], chosen: 'x25519' }), 'B');
     assert.equal(grade({ groups: ['x25519'], chosen: 'x25519' }), 'C');
@@ -326,6 +390,12 @@ describe('grading', () => {
     assert.deepEqual([status.pq_kex, status.hybrid, status.pq_default, status.tls13, status.pq_auth], ['yes', 'yes', 'yes', 'yes', 'no']);
     assert.ok(a.features.every((f) => f.name && f.what && f.detail && ['yes', 'partial', 'no', 'unknown'].includes(f.status)));
     assert.deepEqual([a.verdict, a.key_exchange, a.default_group], ['Quantum-safe key exchange', 'pq', 'X25519MLKEM768']);
+    const verified = assess(fake({ ...pq, handshake: { group: 'X25519MLKEM768', verified: true, error: null } }));
+    assert.ok(verified.findings.some((f) => f.severity === 'good' && f.title === 'Post-quantum handshake verified with X25519MLKEM768'));
+    assert.match(verified.features[0].detail, /Verified by a completed handshake with X25519MLKEM768/);
+    const failed = assess(fake({ ...pq, handshake: { group: 'X25519MLKEM768', verified: false, error: 'alert: handshake_failure' } }));
+    assert.ok(failed.findings.some((f) => f.severity === 'warn' && /handshake with X25519MLKEM768 failed/.test(f.title)));
+    assert.equal(failed.features[0].status, 'partial');
     assert.equal(assess(fake({ ...pq, pqCert: true })).verdict, 'Quantum-safe');
     assert.equal(assess(fake({ groups: ['x25519'], chosen: 'x25519' })).verdict, 'Not quantum-safe');
     assert.equal(assess(fake({ protocols: ['SSL 3.0'] , suites12: [] })).verdict, 'Insecure today');
@@ -360,9 +430,33 @@ describe('loopback tls', () => {
     assert.deepEqual(r.http.stack, ['nginx']);
     assert.ok(r.http.http3 && r.http.status === 200);
     if (groups.includes('X25519MLKEM768')) {                 // OpenSSL 3.5+
+      assert.deepEqual(r.tls13.pq_handshake, { group: 'X25519MLKEM768', verified: true, error: null });
+      assert.equal(r.connection.group, 'X25519MLKEM768');
+      assert.ok(r.assessment.findings.some((f) => f.title === 'Post-quantum handshake verified with X25519MLKEM768'));
       assert.equal(r.tls13.selected_pq_first, 'X25519MLKEM768');
       assert.deepEqual([r.assessment.key_exchange, r.assessment.grade], ['pq', 'B']);   // untrusted certificate caps it
     } else assert.equal(r.assessment.key_exchange, 'classical');
+  });
+
+  it('completes a real key exchange with every post-quantum group', async (t) => {
+    const GROUPS = { X25519MLKEM768: 0x11ec, SecP256r1MLKEM768: 0x11eb, SecP384r1MLKEM1024: 0x11ed, MLKEM512: 0x0200, MLKEM768: 0x0201, MLKEM1024: 0x0202 };
+    let done = 0;
+    for (const [name, code] of Object.entries(GROUPS)) {
+      let server;
+      try { server = await tlsServer(pem, { ecdhCurve: name, minVersion: 'TLSv1.3' }); } catch { continue; }   // TLS library without ML-KEM
+      open.push(server);
+      const got = await fetchCertificates(node, '127.0.0.1', server.port, 'localhost', { groups: [code], timeoutMs: 4000 });
+      assert.equal(got.group, name);
+      assert.equal(got.certs.length, 1);                      // decrypted, so both sides derived the same secret
+      done++;
+    }
+    if (!done) t.skip('this Node build has no ML-KEM TLS groups to test against');
+    // A server without the group refuses instead of completing.
+    const classical = await tlsServer(pem, { ecdhCurve: 'prime256v1' });
+    open.push(classical);
+    await assert.rejects(fetchCertificates(node, '127.0.0.1', classical.port, 'localhost', { groups: [0x11ec], timeoutMs: 4000 }), /alert|closed/);
+    const r = await scan(node, `localhost:${classical.port}`, local);
+    assert.equal(r.tls13.pq_handshake, null);
   });
 
   it('scans a classical-only server', async () => {

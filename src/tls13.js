@@ -5,14 +5,36 @@
 // (X25519 or P-256), derive the server handshake traffic key (RFC 8446
 // section 7.1), decrypt the server's flight, and read EncryptedExtensions,
 // Certificate and CertificateVerify. We then hang up without sending Finished.
+//
+// The same handshake can be run with a post-quantum group (ML-KEM hybrids or
+// pure ML-KEM, see mlkem.js). The server's flight is encrypted under keys
+// derived from the shared secret, so decrypting it proves that the server
+// really completed the lattice key exchange, not merely advertised it.
 
 import { ALERTS, SIG_SCHEMES, cipherName, groupName } from './registry.js';
 import { Reader, Stream, ascii, concat, random, u16, vec } from './bytes.js';
 import { HRR_RANDOM, alpnExt, ext, isIp, parseServerHello, newResult, sigAlgsExt, sniExt } from './tlsprobe.js';
 import { equal } from './bytes.js';
+import * as mlkem from './mlkem.js';
 
 const SUITES = { 0x1301: { hash: 'SHA-256', hashLen: 32, keyLen: 16 }, 0x1302: { hash: 'SHA-384', hashLen: 48, keyLen: 32 } };
 const X25519 = 0x001d, P256 = 0x0017;
+const CLASSICAL = {
+  [X25519]: { alg: { name: 'X25519' }, bits: 256, size: 32 },
+  [P256]: { alg: { name: 'ECDH', namedCurve: 'P-256' }, bits: 256, size: 65 },
+  0x0018: { alg: { name: 'ECDH', namedCurve: 'P-384' }, bits: 384, size: 97 },
+};
+// Post-quantum groups this module can complete: [ML-KEM level, classical partner, ML-KEM part first?]
+// (draft-ietf-tls-ecdhe-mlkem and draft-ietf-tls-mlkem).
+const POST_QUANTUM = {
+  0x11ec: [768, X25519, true],      // X25519MLKEM768
+  0x11eb: [768, P256, false],       // SecP256r1MLKEM768
+  0x11ed: [1024, 0x0018, false],    // SecP384r1MLKEM1024
+  0x0200: [512, null], 0x0201: [768, null], 0x0202: [1024, null],
+};
+/** Groups a full handshake can be completed with. */
+export const canHandshake = (group) => group in CLASSICAL || group in POST_QUANTUM;
+export const isPostQuantumHandshake = (group) => group in POST_QUANTUM;
 
 async function hmac(hash, key, data) {
   const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash }, false, ['sign']);
@@ -26,24 +48,50 @@ async function expandLabel(hash, secret, label, context, length) {
   return (await hmac(hash, secret, info)).subarray(0, length);
 }
 
-async function keyShares() {
-  const x = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
-  const p = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+async function classicalShare(group) {
+  const { alg, bits } = CLASSICAL[group];
+  const pair = await crypto.subtle.generateKey(alg, true, ['deriveBits']);
   return {
-    [X25519]: { key: x.privateKey, pub: new Uint8Array(await crypto.subtle.exportKey('raw', x.publicKey)), alg: { name: 'X25519' }, bits: 256 },
-    [P256]: { key: p.privateKey, pub: new Uint8Array(await crypto.subtle.exportKey('raw', p.publicKey)), alg: { name: 'ECDH', namedCurve: 'P-256' }, bits: 256 },
+    pub: new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)),
+    async derive(serverShare) {
+      const peer = await crypto.subtle.importKey('raw', serverShare, alg, false, []);
+      return new Uint8Array(await crypto.subtle.deriveBits({ name: alg.name, public: peer }, pair.privateKey, bits));
+    },
   };
 }
+/** A key share: the bytes to send, and derive(server's share) -> shared secret. */
+async function keyShare(group) {
+  if (group in CLASSICAL) return classicalShare(group);
+  const [level, partner, kemFirst] = POST_QUANTUM[group];
+  const kem = mlkem.keygen(level), ctSize = mlkem.sizes(level).ciphertext;
+  if (partner === null) return { pub: kem.publicKey, derive: async (share) => mlkem.decapsulate(level, kem.privateKey, share) };
+  const classical = await classicalShare(partner), size = CLASSICAL[partner].size;
+  return {
+    pub: kemFirst ? concat(kem.publicKey, classical.pub) : concat(classical.pub, kem.publicKey),
+    async derive(share) {
+      if (share.length !== ctSize + size) throw new Error('server key share has the wrong length');
+      const ct = kemFirst ? share.subarray(0, ctSize) : share.subarray(size);
+      const point = kemFirst ? share.subarray(ctSize) : share.subarray(0, size);
+      const kemSecret = mlkem.decapsulate(level, kem.privateKey, ct), ecSecret = await classical.derive(point);
+      return kemFirst ? concat(kemSecret, ecSecret) : concat(ecSecret, kemSecret);
+    },
+  };
+}
+async function keyShares(groups) {
+  const shares = {};
+  for (const group of groups) shares[group] = await keyShare(group);
+  return shares;
+}
 
-function clientHello(host, shares) {
+function clientHello(host, groups, shares) {
   const exts = [];
   if (host && !isIp(host)) exts.push(sniExt(host));
-  exts.push(ext(10, vec(concat(u16(X25519), u16(P256)), 2)));
+  exts.push(ext(10, vec(concat(...groups.map(u16)), 2)));
   exts.push(sigAlgsExt());
   exts.push(alpnExt(['h2', 'http/1.1']));
   exts.push(ext(43, vec(u16(0x0304), 1)));
   exts.push(ext(45, vec(Uint8Array.of(1), 1)));
-  exts.push(ext(51, vec(concat(...[X25519, P256].map((g) => concat(u16(g), vec(shares[g].pub, 2)))), 2)));
+  exts.push(ext(51, vec(concat(...groups.map((g) => concat(u16(g), vec(shares[g].pub, 2)))), 2)));
   const body = concat(u16(0x0303), random(32), vec(random(32), 1), vec(concat(u16(0x1302), u16(0x1301)), 2),
     vec(Uint8Array.of(0), 1), vec(concat(...exts), 2));
   return concat(Uint8Array.of(1), vec(body, 3));   // handshake message, no record header
@@ -53,9 +101,9 @@ function clientHello(host, shares) {
  * Returns { certs: Uint8Array[], alpn, cipher, group, signatureScheme, version }.
  * Throws when the server cannot do TLS 1.3 with X25519/P-256 and AES-GCM.
  */
-export async function fetchCertificates(net, address, port, host, { timeoutMs = 8000, prelude = null } = {}) {
-  const shares = await keyShares();
-  const hello = clientHello(host, shares);
+export async function fetchCertificates(net, address, port, host, { timeoutMs = 8000, prelude = null, groups = [X25519, P256] } = {}) {
+  const shares = await keyShares(groups);
+  const hello = clientHello(host, groups, shares);
   const stream = new Stream(await net.connect(address, port, timeoutMs), timeoutMs);
   try {
     if (prelude) await prelude(stream);
@@ -93,8 +141,7 @@ export async function fetchCertificates(net, address, port, host, { timeoutMs = 
     if (!serverPub) throw new Error('ServerHello without key_share');
 
     // --- key schedule ---
-    const peer = await crypto.subtle.importKey('raw', serverPub, share.alg, false, []);
-    const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: share.alg.name, public: peer }, share.key, share.bits));
+    const shared = await share.derive(serverPub);
     const { hash, hashLen, keyLen } = suite;
     const zeros = new Uint8Array(hashLen);
     const early = await hmac(hash, zeros, zeros);

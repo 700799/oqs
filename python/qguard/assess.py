@@ -36,6 +36,7 @@ def assess(result):
     draft_groups = [g for g in groups if g["kind"] == "pq-draft"]
     default_group = tls13.get("selected_pq_first")
     default_kind = tls13.get("selected_pq_first_kind")
+    pq_handshake = tls13.get("pq_handshake") or {}
 
     # ---------------- key exchange ----------------
     if pq_groups:
@@ -64,6 +65,17 @@ def assess(result):
             findings.append(_finding(INFO, "Key exchange", "Pure ML-KEM only, no hybrid",
                                      "Hybrids keep a classical safety net in case ML-KEM is ever weakened; "
                                      "most guidance (IETF, BSI, ANSSI) currently recommends hybrids."))
+        if pq_handshake.get("verified") is True:
+            findings.append(_finding(GOOD, "Key exchange",
+                                     "Post-quantum handshake verified with %s" % pq_handshake.get("group"),
+                                     "The scanner completed a real ML-KEM key exchange with the server and decrypted "
+                                     "its reply, so the support is working and not merely advertised."))
+        elif pq_handshake.get("verified") is False:
+            findings.append(_finding(WARN, "Key exchange",
+                                     "Post-quantum handshake with %s failed" % pq_handshake.get("group"),
+                                     "The server names this group, but the key exchange could not be completed (%s) "
+                                     "while a classical handshake worked. Clients offering ML-KEM may fail to "
+                                     "connect or fall back." % pq_handshake.get("error")))
     elif draft_groups:
         kex = "pq-draft"
         findings.append(_finding(WARN, "Key exchange", "Only obsolete draft Kyber is offered",
@@ -197,7 +209,8 @@ def assess(result):
         grade = "F"
     elif kex == "pq":
         default_pq = default_kind in ("pq-hybrid", "pq")
-        clean = modern_floor and default_pq and cert.get("trusted") is not False
+        clean = (modern_floor and default_pq and cert.get("trusted") is not False
+                 and pq_handshake.get("verified") is not False)
         if clean and auth == "pq":
             grade = "A+"
         elif clean:
@@ -485,11 +498,17 @@ def tls_features(result, assessment):
     pq = [g["name"] for g in groups if g["kind"] in ("pq-hybrid", "pq")]
     hybrids = [g["name"] for g in groups if g["kind"] == "pq-hybrid"]
     default_pq = tls13.get("selected_pq_first_kind") in ("pq-hybrid", "pq")
+    pq_handshake = tls13.get("pq_handshake") or {}
     suites13, suites12 = tls13.get("ciphers", []), tls12.get("ciphers", [])
     suites = suites13 + suites12
     out = [
-        _feature("pq_kex", "Post-quantum key exchange (ML-KEM)", YES if pq else NO,
-                 ", ".join(pq) if pq else "No ML-KEM group accepted."),
+        _feature("pq_kex", "Post-quantum key exchange (ML-KEM)",
+                 NO if not pq else PARTIAL if pq_handshake.get("verified") is False else YES,
+                 "No ML-KEM group accepted." if not pq else ", ".join(pq) + (
+                     ". Verified by a completed handshake with %s." % pq_handshake.get("group")
+                     if pq_handshake.get("verified") is True
+                     else ". The handshake with %s failed." % pq_handshake.get("group")
+                     if pq_handshake.get("verified") is False else "")),
         _feature("hybrid", "Hybrid key exchange", YES if hybrids else NO,
                  ", ".join(hybrids) if hybrids else ("Only pure ML-KEM is offered." if pq else "Not available.")),
         _feature("pq_default", "Post-quantum by default",

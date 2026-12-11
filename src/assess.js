@@ -51,6 +51,7 @@ export function assess(result) {
   const draftGroups = groups.filter((g) => g.kind === 'pq-draft');
   const defaultGroup = tls13.selected_pq_first ?? null;
   const defaultPq = PQ_KINDS.includes(tls13.selected_pq_first_kind);
+  const pqHandshake = tls13.pq_handshake || {};
 
   // ---------------- key exchange ----------------
   let kex;
@@ -80,6 +81,15 @@ export function assess(result) {
       add(INFO, 'Key exchange', 'Pure ML-KEM only, no hybrid',
         'Hybrids keep a classical safety net in case ML-KEM is ever weakened; ' +
         'most guidance (IETF, BSI, ANSSI) currently recommends hybrids.');
+    }
+    if (pqHandshake.verified === true) {
+      add(GOOD, 'Key exchange', `Post-quantum handshake verified with ${str(pqHandshake.group)}`,
+        'The scanner completed a real ML-KEM key exchange with the server and decrypted its reply, ' +
+        'so the support is working and not merely advertised.');
+    } else if (pqHandshake.verified === false) {
+      add(WARN, 'Key exchange', `Post-quantum handshake with ${str(pqHandshake.group)} failed`,
+        `The server names this group, but the key exchange could not be completed (${str(pqHandshake.error)}) ` +
+        'while a classical handshake worked. Clients offering ML-KEM may fail to connect or fall back.');
     }
   } else if (draftGroups.length) {
     kex = 'pq-draft';
@@ -223,7 +233,7 @@ export function assess(result) {
   let grade;
   if (fatal) grade = 'F';
   else if (kex === 'pq') {
-    const clean = modernFloor && defaultPq && !untrusted;
+    const clean = modernFloor && defaultPq && !untrusted && pqHandshake.verified !== false;
     grade = clean && auth === 'pq' ? 'A+' : clean ? 'A' : 'B';
   } else grade = protocols['TLS 1.3'] && modernFloor ? 'C' : 'D';
 
@@ -493,6 +503,7 @@ const feature = (id, name, status, detail) => ({ id, name, status, detail, what:
 function tlsFeatures(result, assessment) {
   const protocols = Object.fromEntries((result.protocols ?? []).map((p) => [p.id, p.supported]));
   const tls13 = result.tls13 || {};
+  const pqHandshake = tls13.pq_handshake || {};
   const tls12 = result.tls12 || {};
   const groups = (tls13.groups ?? []).filter((g) => g.supported);
   const pq = groups.filter(isPq);
@@ -507,8 +518,10 @@ function tlsFeatures(result, assessment) {
   const allStrong = strong.length === suites.length;
   const sha384 = suites.find((c) => c.name.endsWith('SHA384'));
   return [
-    feature('pq_kex', 'Post-quantum key exchange (ML-KEM)', pq.length ? YES : NO,
-      pq.length ? names(pq) : 'No ML-KEM group accepted.'),
+    feature('pq_kex', 'Post-quantum key exchange (ML-KEM)', !pq.length ? NO : pqHandshake.verified === false ? PARTIAL : YES,
+      !pq.length ? 'No ML-KEM group accepted.'
+        : names(pq) + (pqHandshake.verified === true ? `. Verified by a completed handshake with ${str(pqHandshake.group)}.`
+          : pqHandshake.verified === false ? `. The handshake with ${str(pqHandshake.group)} failed.` : '')),
     feature('hybrid', 'Hybrid key exchange', hybrids.length ? YES : NO,
       hybrids.length ? names(hybrids) : pq.length ? 'Only pure ML-KEM is offered.' : 'Not available.'),
     feature('pq_default', 'Post-quantum by default',

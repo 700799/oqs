@@ -9,9 +9,9 @@ import * as ikeprobe from './ikeprobe.js';
 import * as x509 from './x509.js';
 import { assess, assessIke, assessSsh } from './assess.js';
 import { buildClientHello, probe } from './tlsprobe.js';
-import { fetchCertificates } from './tls13.js';
+import { fetchCertificates, isPostQuantumHandshake } from './tls13.js';
 
-export const VERSION = '2.0.0';
+export const VERSION = '2.1.0';
 const ALL_GROUPS = [...registry.GROUPS.keys()];
 const isPq = (g) => registry.PQ_KINDS.includes(registry.groupKind(g));
 const PQ_GROUPS = ALL_GROUPS.filter(isPq);
@@ -306,20 +306,43 @@ export class Scanner {
     return [info, certs];
   }
 
+  /** One real TLS 1.3 key exchange, far enough to decrypt the server's flight. */
+  async exchange(groups) {
+    const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs: this.timeoutMs, prelude: this.prelude, groups }));
+    if (!got) throw new Error('connection budget spent');
+    return got;
+  }
+
   /**
-   * Complete a real TLS 1.3 key exchange (WebCrypto) far enough to decrypt the
-   * certificate chain, which TLS 1.3 sends encrypted, and learn the ALPN protocol.
+   * Complete real handshakes: first with the server's post-quantum group
+   * (ML-KEM done here, in mlkem.js), which proves the lattice key exchange
+   * works and is not merely advertised, then, if that was not possible, with
+   * a classical group. Either one decrypts the certificate chain, which
+   * TLS 1.3 sends encrypted. Returns [connection, certificates, pq_handshake].
    */
-  async handshake() {
-    const conn = { library: 'qguard (WebCrypto)' };
-    let ders = [];
+  async handshake(tls13) {
+    const conn = { library: 'qguard (WebCrypto, own ML-KEM)' };
+    const describe = (got) => Object.assign(conn, { version: got.version, cipher: got.cipher, alpn: got.alpn, group: got.group, signature: got.signatureScheme });
+    const able = (tls13?.groups ?? []).filter((g) => g.supported && isPostQuantumHandshake(parseInt(g.id, 16)));
+    const target = able.find((g) => g.name === tls13.selected_pq_first) ?? able[0];
+    let pq = null;
+    if (target) {
+      try {
+        const got = await this.exchange([parseInt(target.id, 16)]);
+        describe(got);
+        return [conn, got.certs, { group: target.name, verified: true, error: null }];
+      } catch (err) { pq = { group: target.name, verified: false, error: err.message || err.name }; }
+    }
     try {
-      const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs: this.timeoutMs, prelude: this.prelude }));
-      if (!got) throw new Error('connection budget spent');
-      ders = got.certs;
-      Object.assign(conn, { version: got.version, cipher: got.cipher, alpn: got.alpn, group: got.group, signature: got.signatureScheme });
-    } catch (err) { conn.error = err.message || err.name; }
-    return [conn, ders];
+      const got = await this.exchange(undefined);
+      describe(got);
+      return [conn, got.certs, pq];
+    } catch (err) {
+      conn.error = err.message || err.name;
+      // Neither handshake worked, so the failure says nothing about ML-KEM in particular.
+      if (pq) pq = { group: pq.group, verified: null, error: pq.error };
+      return [conn, [], pq];
+    }
   }
 
   /** One HEAD request to fingerprint the serving stack. */
@@ -431,12 +454,17 @@ export class Scanner {
     result.status = 'ok';
 
     const top = [...LEGACY_VERSIONS].reverse().find((v) => raw[v]);
-    const [tls13, legacy, [conn, ders], [http, platform]] = await Promise.all([
-      raw[0x0304] ? this.tls13() : null,
+    const modern = async () => {
+      if (!raw[0x0304]) return [null, { library: 'qguard (WebCrypto, own ML-KEM)' }, [], null];
+      const info = await this.tls13();
+      return [info, ...await this.handshake(info)];
+    };
+    const [[tls13, conn, ders, pqHandshake], legacy, [http, platform]] = await Promise.all([
+      modern(),
       top ? this.legacy(top) : [null, []],
-      raw[0x0304] ? this.handshake() : [{ library: 'qguard (WebCrypto)' }, []],
       this.proto === 'tls' ? this.http() : [null, null],
     ]);
+    if (tls13) tls13.pq_handshake = pqHandshake;
     result.tls13 = tls13;
     result.tls12 = legacy[0];
     const certs = ders.length ? ders : legacy[1];

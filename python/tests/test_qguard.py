@@ -16,7 +16,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from qguard import assess, registry, tlsprobe
+from qguard import assess, registry, tls13, tlsprobe
 from qguard.__main__ import main
 from qguard.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target, target_key
 
@@ -454,6 +454,19 @@ class GradingTests(unittest.TestCase):
         self.assertEqual(self.grade(protocols=("TLS 1.0",)), "F")
         self.assertEqual(self.grade(suites12=(0x0002,), **pq), "F")                      # NULL cipher
 
+    def test_post_quantum_handshake_result(self):
+        def graded(handshake):
+            r = fake_result(groups=(0x11EC, 29), default=0x11EC)
+            r["tls13"]["pq_handshake"] = handshake
+            return assess.assess(r)
+        ok = graded({"group": "X25519MLKEM768", "verified": True, "error": None})
+        self.assertEqual(ok["grade"], "A")
+        self.assertIn("Verified by a completed handshake", ok["features"][0]["detail"])
+        bad = graded({"group": "X25519MLKEM768", "verified": False, "error": "alert: handshake_failure"})
+        self.assertEqual((bad["grade"], bad["features"][0]["status"]), ("B", "partial"))
+        self.assertEqual(graded({"group": "X25519MLKEM768", "verified": None, "error": "timeout"})["grade"], "A")
+        self.assertEqual(graded(None)["grade"], "A")
+
     def test_feature_checklist(self):
         def status(result):
             a = assess.assess(result)
@@ -519,11 +532,33 @@ class LoopbackTests(unittest.TestCase):
         self.assertTrue(r["http"]["http3"])
         if HAVE_MLKEM:
             self.assertIn("X25519MLKEM768", groups)
+            if tls13.SUPPORTED:
+                self.assertEqual(r["tls13"]["pq_handshake"], {"group": "X25519MLKEM768", "verified": True, "error": None})
+                self.assertEqual(r["connection"]["group"], "X25519MLKEM768")
+                self.assertTrue(any(f["title"] == "Post-quantum handshake verified with X25519MLKEM768"
+                                    for f in r["assessment"]["findings"]))
             self.assertEqual(r["tls13"]["selected_pq_first"], "X25519MLKEM768")
             self.assertEqual(r["assessment"]["key_exchange"], "pq")
             self.assertEqual(r["assessment"]["grade"], "B")     # untrusted cert caps it
         else:
             self.assertEqual(r["assessment"]["key_exchange"], "classical")
+
+    @unittest.skipUnless(HAVE_MLKEM and tls13.SUPPORTED, "needs ML-KEM in OpenSSL and in cryptography")
+    def test_post_quantum_handshake(self):
+        """A real key exchange: decrypting the reply proves both sides derived the same secret.
+        Python's ssl module cannot pin a server to the other ML-KEM groups, so only the default is tested here."""
+        server = LoopbackServer(self.pem)
+        try:
+            got = tls13.handshake("127.0.0.1", server.port, "localhost", 0x11EC, timeout=5)
+        finally:
+            server.close()
+        self.assertEqual((got["group"], len(got["certs"])), ("X25519MLKEM768", 1))
+        server = LoopbackServer(self.pem, lambda ctx: ctx.set_ecdh_curve("prime256v1"))
+        try:
+            with self.assertRaises((ValueError, OSError)):
+                tls13.handshake("127.0.0.1", server.port, "localhost", 0x11EC, timeout=5)
+        finally:
+            server.close()
 
     def test_classical_only_server(self):
         r = self.scan(lambda ctx: ctx.set_ecdh_curve("prime256v1"))

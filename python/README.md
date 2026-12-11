@@ -35,6 +35,10 @@ for feature in result["assessment"]["features"]:
   `SecP384r1MLKEM1024`), pure ML-KEM, obsolete draft Kyber and classical groups,
   and which one the server picks by default. TLS 1.3 groups are read from
   HelloRetryRequests, so detection does not depend on your OpenSSL version.
+* **Verified handshake:** when a server offers an ML-KEM group, qguard completes
+  a real key exchange with it and decrypts the server's reply, so the result
+  says whether post-quantum key exchange actually works, not just that it is
+  advertised. Needs a `cryptography` version with ML-KEM; older ones skip this.
 * **Protocol versions** from SSL 3.0 to TLS 1.3, **cipher suites**, TLS 1.2
   curves and DH sizes.
 * **Certificate:** key and signature algorithms (ML-DSA and SLH-DSA
