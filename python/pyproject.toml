@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,6 +8,9 @@ dynamic = ["version"]
 description = "Post-quantum readiness scanner: checks TLS, STARTTLS, SSH and IKEv2 servers for ML-KEM key exchange, protocol versions, ciphers and certificates"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "700799" }]
 dependencies = ["cryptography>=42"]
 keywords = ["post-quantum", "tls", "ml-kem", "ssh", "ikev2", "scanner", "security"]
 classifiers = [
