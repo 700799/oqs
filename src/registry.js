@@ -19,6 +19,7 @@ export function describeCipher(code) {
   else if (name.includes('_ECDHE_')) [kex, fs] = ['ECDHE', true];
   else if (name.includes('_DHE_')) [kex, fs] = ['DHE', true];
   else if (name.includes('_anon_')) [kex, fs] = ['anonymous DH', false];
+  else if (name.includes('_ECDH_')) [kex, fs] = ['static ECDH', false];
   else [kex, fs] = ['RSA key transport', false];
 
   const body = tls13 ? name.slice(4) : name.split('WITH_').pop();
@@ -29,7 +30,7 @@ export function describeCipher(code) {
   else if (name.includes('_128_')) [enc, bits] = [algo, 128];
   else if (name.includes('3DES')) [enc, bits] = ['3DES-CBC', 112];
   else if (name.includes('NULL')) [enc, bits] = ['NULL', 0];
-  else if (name.includes('DES40') || name.includes('RC4_40')) [enc, bits] = ['export-grade', 40];
+  else if (name.includes('DES40') || name.includes('_40_')) [enc, bits] = ['export-grade', 40];
   else if (name.includes('DES')) [enc, bits] = ['DES-CBC', 56];
   else [enc, bits] = ['unknown', 0];
 

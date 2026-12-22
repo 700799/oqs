@@ -31,16 +31,17 @@ PRF_NAMES = {1: "HMAC-MD5", 2: "HMAC-SHA1", 4: "AES128-XCBC", 5: "HMAC-SHA2-256"
 INTEG_NAMES = {1: "HMAC-MD5-96", 2: "HMAC-SHA1-96", 5: "AES-XCBC-96", 12: "HMAC-SHA2-256-128",
                13: "HMAC-SHA2-384-192", 14: "HMAC-SHA2-512-256"}
 KE_NAMES = {1: "modp768", 2: "modp1024", 5: "modp1536", 14: "modp2048", 15: "modp3072", 16: "modp4096",
-            17: "modp6144", 18: "modp8192", 19: "ecp256", 20: "ecp384", 21: "ecp521", 28: "brainpoolP256r1",
+            17: "modp6144", 18: "modp8192", 19: "ecp256", 20: "ecp384", 21: "ecp521", 22: "modp1024s160",
+            23: "modp2048s224", 24: "modp2048s256", 28: "brainpoolP256r1",
             29: "brainpoolP384r1", 30: "brainpoolP512r1", 31: "curve25519", 32: "curve448",
             35: "ml-kem-512", 36: "ml-kem-768", 37: "ml-kem-1024"}
 NAMES = {ENCR: ENCR_NAMES, PRF: PRF_NAMES, INTEG: INTEG_NAMES, KE: KE_NAMES, ADDKE1: KE_NAMES}
 MLKEM = (36, 37, 35)
-WEAK_GROUPS = (1, 2, 5)
-_MODP_BYTES = {1: 96, 2: 128, 5: 192, 14: 256, 15: 384, 16: 512}
+WEAK_GROUPS = (1, 2, 5, 22, 23, 24)   # RFC 8247 section 2.4: MUST NOT or SHOULD NOT
+_MODP_BYTES = {1: 96, 2: 128, 5: 192, 14: 256, 15: 384, 16: 512, 22: 128, 23: 256, 24: 256}
 _CURVES = {19: ec.SECP256R1, 20: ec.SECP384R1, 21: ec.SECP521R1}
 # Classical groups probed, strongest/most common first.
-CLASSICAL_GROUPS = [31, 19, 20, 21, 32, 14, 15, 16, 5, 2]
+CLASSICAL_GROUPS = [31, 19, 20, 21, 32, 14, 15, 16, 24, 23, 5, 2, 22, 1]
 
 N_NO_PROPOSAL, N_INVALID_KE, N_COOKIE = 14, 17, 16390
 N_FRAGMENTATION, N_SIG_HASHES, N_USE_PPK, N_INTERMEDIATE = 16430, 16431, 16435, 16438

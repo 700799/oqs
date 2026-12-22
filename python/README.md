@@ -39,12 +39,19 @@ for feature in result["assessment"]["features"]:
   a real key exchange with it and decrypts the server's reply, so the result
   says whether post-quantum key exchange actually works, not just that it is
   advertised. Needs a `cryptography` version with ML-KEM; older ones skip this.
+* **What current browsers get:** the group a browser ends up with, whether a
+  browser-sized request survives arriving in two packets, and whether HTTP/3
+  and the other IP addresses of the same name give the same protection.
+* **Keys breakable without a quantum computer:** short DH and RSA keys, SHA-1
+  signed certificates, static RSA key exchange, reused "ephemeral" keys, a
+  missing TLS 1.3 downgrade marker.
 * **Protocol versions** from SSL 3.0 to TLS 1.3, **cipher suites**, TLS 1.2
   curves and DH sizes.
 * **Certificate:** key and signature algorithms (ML-DSA and SLH-DSA
   recognised), validity and trust.
 * **SSH:** key exchange methods (`mlkem768x25519-sha256`,
-  `sntrup761x25519-sha512`), host keys, ciphers, MACs. One connection, no login.
+  `sntrup761x25519-sha512`), host keys, ciphers, MACs. ML-KEM is verified with a
+  real key exchange and the host key's signature. One connection, no login.
 * **IKEv2:** ML-KEM as an additional key exchange (RFC 9370), post-quantum
   preshared keys (RFC 8784), accepted groups, weak options.
 * A grade from A+ to F, findings, and a checklist of quantum-safe features with

@@ -82,6 +82,16 @@ The result is in the report:
 - `false`: the server advertises the group, but the exchange failed while a classical one succeeded. This caps the grade at B, because real clients may fail or fall back.
 - `null`: it could not be tested either way; no penalty.
 
+### It checks what browsers actually get
+
+Supporting ML-KEM and delivering it are different things. From version 2.2, qguard also sends the request a current browser sends and reports what comes back:
+
+- **The group a browser ends up with.** A server that only has `SecP384r1MLKEM1024` supports post-quantum key exchange, yet gives browsers a classical one, because browsers do not offer that group.
+- **Large requests.** An ML-KEM key makes the first message larger than one network packet. Some servers and firewalls read only the first piece, or drop it, and browsers then fail to connect.
+- **HTTP/3 and other addresses.** HTTP/3 and IPv6 are often served by different software. One of them can still be classical while the main address looks fine.
+
+A problem with any of these holds the grade at B, and the finding says which one it is.
+
 ## 512, 768 or 1024?
 
 ML-KEM comes in three sizes.
@@ -126,7 +136,9 @@ else:
 | `tls13` | Groups, cipher suites, the server's preference, `pq_handshake` |
 | `tls12` | Cipher suites, curves, Diffie-Hellman size |
 | `certificate` | The chain, and whether it is trusted |
-| `http` | Server software fingerprint, HSTS, HTTP/3 |
+| `modern_client` | The key exchange a current browser gets, and whether its large request gets through |
+| `http3`, `other_addresses` | The group picked over HTTP/3 and at the other IP addresses |
+| `http` | Server software fingerprint, HSTS |
 
 ## Scan many hosts
 
@@ -213,7 +225,7 @@ example.com                        A   Quantum-safe key exchange    kex=X25519ML
 
 - It tests from where you run it. A server behind geo-routing or a split CDN setup can answer differently elsewhere.
 - It checks the TLS endpoint, not what happens behind it. Traffic from your CDN to your origin is a separate connection that needs its own scan.
-- HTTP/3 runs over QUIC, which is not probed. On most stacks it shares the TLS library and behaves the same.
+- For HTTP/3 it reads which group the server picks; it does not complete that handshake.
 - An A is about key exchange. Certificates everywhere are still RSA or ECDSA, and will be until certificate authorities issue post-quantum ones.
 
 ## Links

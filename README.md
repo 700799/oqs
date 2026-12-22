@@ -137,14 +137,22 @@ protocol and deny-list rules, plus at most 10 ad hoc hosts per run
 | Group preference | Post-quantum listed first (what browsers send), then classical listed first (does the server enforce PQ?) |
 | Cipher suites | Offer all, strike the winner, repeat, for TLS 1.3 and for the highest older version |
 | TLS 1.2 key exchange | Curve, DH prime size and signature scheme from the plaintext ServerKeyExchange |
-| Post-quantum handshake | When an ML-KEM group is offered, the scanner completes a real key exchange with it (ML-KEM key generation and decapsulation, FIPS 203) and decrypts the server's reply, which proves both sides derived the same secret. Reported as verified, failed, or not testable. Covers `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` and pure ML-KEM |
+| Post-quantum handshake | The scanner completes a real key exchange with every ML-KEM group the server accepts (ML-KEM key generation and decapsulation, FIPS 203) and decrypts the server's reply, which proves both sides derived the same secret. Each group is reported as verified, failed, or not testable. Covers `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` and pure ML-KEM |
+| What current browsers get | A ClientHello with the groups, key shares and signature algorithms Chromium sends. The result can differ from what the server supports: one that only has `SecP384r1MLKEM1024` gives browsers a classical key exchange |
+| Requests larger than one packet | An ML-KEM key share makes the ClientHello larger than one packet. The scanner sends it in two pieces, and if that fails, in one piece and without the large key. Servers and firewalls that read only the first piece or drop large messages break current browsers |
+| HTTP/3 | When the site advertises HTTP/3, the same browser offer is sent in a QUIC Initial packet (RFC 9001), because QUIC is often served by different software with its own settings. Needs UDP, so not on Cloudflare Workers |
+| Other addresses | Up to three more IP addresses of the same name get the browser offer, to find IPv6 or a second node that is set up differently |
+| Key reuse, downgrade marker | Two connections with the same "ephemeral" key are reported, and so is a TLS 1.3 server that leaves out the downgrade marker (RFC 8446 section 4.1.3) when it answers in TLS 1.2 |
 | Certificate | The same handshake (or a classical X25519/P-256 one) decrypts the chain; key type, signature algorithm (ML-DSA, SLH-DSA and composite OIDs recognised), validity, host name. Chain trust is verified on Node only |
 | Serving stack | `HEAD /`: Server/Via headers, CDN fingerprints, HSTS, ALPN, HTTP/3 advertisement |
 
 ### SSH
 
 One TCP connection. An SSH server announces every algorithm it accepts in
-plaintext before key exchange, so the scanner reads the banner and KEXINIT and
+plaintext before key exchange, so the scanner reads the banner and KEXINIT. If
+the server offers `mlkem768x25519-sha256` or `mlkem768nistp256-sha256`, the
+scanner completes that key exchange and checks the host key's signature over
+it, which only fits if both sides derived the same secret. Then it
 disconnects. Post-quantum hybrids recognised: `mlkem768x25519-sha256`,
 `sntrup761x25519-sha512` and the other ML-KEM/NTRU Prime/Kyber names. In SSH
 the client's order decides, so the report shows what a current OpenSSH client
@@ -160,7 +168,8 @@ About 15 UDP packets, all unauthenticated IKE_SA_INIT requests:
   accepting gateway answers `INVALID_KE_PAYLOAD` without doing any Diffie-Hellman
   work.
 * `USE_PPK` shows support for post-quantum preshared keys (RFC 8784).
-* Weak options (3DES, groups under 2048 bits) and IKEv1-only gateways are flagged.
+* Weak options (3DES, groups under 2048 bits, and groups 22 to 24, whose
+  parameters are of unknown origin, RFC 8247) and IKEv1-only gateways are flagged.
 
 Authentication happens in the encrypted IKE_AUTH exchange and cannot be seen.
 Gateways that only answer known peer addresses appear as "no answer".
@@ -194,6 +203,8 @@ of them.
 | ML-KEM key exchange (FIPS 203) | Agrees the session key with a method Shor's algorithm cannot break; stops "harvest now, decrypt later" |
 | Hybrid key exchange (`X25519MLKEM768` etc.) | Classical and post-quantum exchange combined; an attacker must break both |
 | Post-quantum by default | Server picks the post-quantum group whenever a client offers it |
+| Accepts post-quantum sized requests | A browser-sized ClientHello gets through even when it arrives in two pieces |
+| Post-quantum over HTTP/3 | The QUIC endpoint picks a post-quantum group as well; shown when HTTP/3 is advertised |
 | TLS 1.3 | The only TLS version that can carry ML-KEM |
 | Forward secrecy | Fresh key pair per session; a broken long-term key does not unlock past sessions |
 | ML-DSA / SLH-DSA certificate (FIPS 204 / 205) | Identity signatures a quantum computer cannot forge |
@@ -208,10 +219,29 @@ of them.
 | --- | --- |
 | A+ | Post-quantum key exchange by default and a post-quantum certificate chain |
 | A | Post-quantum key exchange by default; TLS 1.2+ only; no broken ciphers |
-| B | Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, ML-KEM-512 as the only or preferred parameter set, or a post-quantum handshake that fails hold it back |
+| B | Post-quantum key exchange available, but something holds it back (see below) |
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
-| F | Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers |
+| F | Broken today: SSL 3.0, no TLS 1.2+, NULL/export/anonymous ciphers, or RSA or DH keys under 1024 bits |
+
+A server with ML-KEM gets a B instead of an A when:
+
+* **ML-KEM does not reach everyone:** the server prefers a classical group,
+  current browsers end up with one, HTTP/3 or another address of the same name
+  is still classical, or a browser-sized request does not get through.
+* **ML-KEM does not work or is thin:** the post-quantum handshake fails, or
+  ML-KEM-512 is the only or preferred parameter set.
+* **It is breakable without a quantum computer:** legacy protocols or ciphers,
+  DH or RSA keys under 2048 bits, a SHA-1 or MD5 signed certificate, TLS 1.2
+  with static RSA only, or a certificate that is not trusted.
+
+The same weaknesses turn a C into a D. A failure counts against a server only
+after it repeats and a control connection works, so a lost packet does not cost
+a grade. Reused keys, a missing downgrade marker and an extra ML-KEM group that
+does not work are reported as warnings without changing the grade.
+
+When ML-KEM is offered but visitors do not get it, the verdict reads "Partly
+quantum-safe" and the summary says why.
 
 A classical certificate does not cost a grade below A+: public CAs do not issue
 ML-DSA certificates yet, and forged authentication cannot be applied
@@ -234,15 +264,20 @@ with its abuse controls. Open it from a checkout with Jupyter; it needs
 
 ### Limits
 
-* HTTP/3 is reported when advertised but QUIC is not probed.
-* One IP address per host; other load-balancer nodes may differ.
+* HTTP/3 is asked which group it picks; its handshake is not completed.
+* The full scan covers one IP address per host. Up to three others are asked
+  one question each, and nodes behind the same address may still differ.
 * The certificate chain is read over TLS 1.3 with X25519 or P-256, or from the
   TLS 1.2 handshake; a TLS 1.3-only server that accepts neither group shows no
   certificate.
 * Scanning the same IPsec gateway twice within a minute can give an incomplete
   second answer, because gateways throttle unfinished handshakes.
 * Many networks block outbound port 25; use port 587 for `smtp://` targets.
-* Only scan hosts you are entitled to test. A TLS scan is 20-40 short
+* With a connection cap (Cloudflare), the TLS 1.2 curve list can be partial and
+  extra ML-KEM groups may stay unverified. The main group is always checked.
+* On a very bad line (one connection in five lost) one scan in several hundred
+  can still blame the server wrongly. Scan again before acting on a surprise.
+* Only scan hosts you are entitled to test. A TLS scan is about 20-70 short
   connections; SSH is one connection; IKE is about 15 UDP packets.
 
 ## Command line and tests
@@ -255,7 +290,11 @@ node bin/qguard.mjs --protocols tls,starttls,ssh,ike ssh://host ike://vpn-host s
 node bin/qguard.mjs -f targets.txt -o public/data/results.json
 node bin/qguard.mjs --help
 npm test                                                  # loopback servers only
+python3 tools/parity.py | node tools/parity.mjs           # both graders on random results
 ```
+
+`TESTING.md` explains every test, which checks were considered, and why some
+were rejected.
 
 ## Python package (PyPI: `qguard`)
 
@@ -288,9 +327,11 @@ src/tlsprobe.js        ClientHello builder and server-flight parser
 src/tls13.js           real TLS 1.3 key exchange (classical and ML-KEM groups)
 src/mlkem.js           ML-KEM-512/768/1024 (FIPS 203), checked against NIST vectors
 src/sha3.js            SHA-3 and SHAKE (FIPS 202), needed by ML-KEM
+src/chacha.js          ChaCha20-Poly1305, which WebCrypto lacks
+src/quicprobe.js       QUIC Initial packets: which group HTTP/3 picks
 src/x509.js            certificate parsing
 src/starttls.js        SMTP/IMAP/POP3/FTP/LDAP upgrade preambles
-src/sshprobe.js        SSH banner and KEXINIT reader
+src/sshprobe.js        SSH algorithm lists and ML-KEM key exchange
 src/ikeprobe.js        IKEv2 IKE_SA_INIT prober
 src/assess.js          grading, findings and the feature checklist
 src/registry.js        groups, cipher suites, OIDs
@@ -304,6 +345,7 @@ bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
 public/                the page
 python/                the qguard package for PyPI (command line and library)
+tools/                 checks that the two graders agree
 targets.txt            hosts scanned on every GitLab run
 denylist.txt           hosts never scanned
 .gitlab-ci.yml         test + pages jobs

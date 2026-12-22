@@ -38,18 +38,28 @@ export function connect(address, port, timeoutMs) {
   });
 }
 
-/** One UDP request/response. Resolves with the datagram, or null on timeout. */
+/**
+ * One UDP request/response. Resolves with the datagram, or null on timeout.
+ * accept(data) may return a new packet instead of true/false: it is then sent
+ * from the same socket and the wait goes on (QUIC address validation).
+ */
 export function udpExchange(address, port, packet, timeoutMs, accept) {
   return new Promise((resolve, reject) => {
     const sock = dgram.createSocket(address.includes(':') ? 'udp6' : 'udp4');
-    const finish = (fn, value) => { clearTimeout(timer); try { sock.close(); } catch { /* closed */ } fn(value); };
+    let done = false, queue = Promise.resolve();
+    const finish = (fn, value) => { if (done) return; done = true; clearTimeout(timer); try { sock.close(); } catch { /* closed */ } fn(value); };
     const timer = setTimeout(() => finish(resolve, null), timeoutMs);
+    const send = (data) => { if (!done) sock.send(data, (err) => { if (err) finish(reject, err); }); };
     sock.on('error', (err) => finish(reject, err));
     sock.on('message', (msg) => {
       const data = new Uint8Array(msg.buffer, msg.byteOffset, msg.length).slice();
-      if (!accept || accept(data)) finish(resolve, data);
+      queue = queue.then(async () => {
+        const verdict = accept ? await accept(data) : true;
+        if (verdict instanceof Uint8Array) send(verdict);
+        else if (verdict) finish(resolve, data);
+      }).catch((err) => finish(reject, err));
     });
-    sock.connect(port, address, () => sock.send(packet, (err) => { if (err) finish(reject, err); }));
+    sock.connect(port, address, () => send(packet));
   });
 }
 

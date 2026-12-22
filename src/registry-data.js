@@ -1,5 +1,5 @@
 // Code-point registries. Sources: IANA TLS Parameters, RFC 8446, FIPS 203/204/205,
-// draft-ietf-tls-ecdhe-mlkem, draft-ietf-tls-mlkem.
+// RFC 10024 (ML-KEM hybrids), draft-ietf-tls-mlkem, OpenSSL's tlsgroups.h and tlssigalgs.h.
 
 // kind: pq-hybrid | pq | pq-draft (pre-standard Kyber) | classical. Value: [name, kind, note]
 export const GROUPS = new Map(Object.entries({
@@ -17,6 +17,11 @@ export const GROUPS = new Map(Object.entries({
   "SecP384r1MLKEM1024",
   "pq-hybrid",
   "P-384 + ML-KEM-1024; CNSA 2.0 strength hybrid"
+ ],
+ "0x11EE": [
+  "curveSM2MLKEM768",
+  "pq-hybrid",
+  "SM2 + ML-KEM-768; Chinese-standard hybrid, not offered by browsers"
  ],
  "0x0200": [
   "MLKEM512",
@@ -133,7 +138,8 @@ export const LEGACY_CURVES = new Map(Object.entries({
  "0x0013": "secp192r1",
  "0x0016": "secp256k1"
 }).map(([k, v]) => [Number(k), v]));
-export const TLS12_CURVES = [29, 23, 24, 25, 30];
+// Curves that can appear in a TLS 1.2 ServerKeyExchange, common ones first.
+export const TLS12_CURVES = [29, 23, 24, 25, 30, 26, 27, 28, 22, 21, 19];
 
 export const TLS13_CIPHERS = new Map(Object.entries({
  "0x1301": "TLS_AES_128_GCM_SHA256",
@@ -211,11 +217,44 @@ export const LEGACY_CIPHERS = new Map(Object.entries({
  "0x0018": "TLS_DH_anon_WITH_RC4_128_MD5",
  "0x0034": "TLS_DH_anon_WITH_AES_128_CBC_SHA",
  "0x003A": "TLS_DH_anon_WITH_AES_256_CBC_SHA",
- "0xC018": "TLS_ECDH_anon_WITH_AES_128_CBC_SHA"
+ "0xC018": "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
+ "0xC006": "TLS_ECDHE_ECDSA_WITH_NULL_SHA",
+ "0xC010": "TLS_ECDHE_RSA_WITH_NULL_SHA",
+ "0xC015": "TLS_ECDH_anon_WITH_NULL_SHA",
+ "0xC016": "TLS_ECDH_anon_WITH_RC4_128_SHA",
+ "0xC017": "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA",
+ "0xC019": "TLS_ECDH_anon_WITH_AES_256_CBC_SHA",
+ "0x00A6": "TLS_DH_anon_WITH_AES_128_GCM_SHA256",
+ "0x00A7": "TLS_DH_anon_WITH_AES_256_GCM_SHA384",
+ "0x006C": "TLS_DH_anon_WITH_AES_128_CBC_SHA256",
+ "0x006D": "TLS_DH_anon_WITH_AES_256_CBC_SHA256",
+ "0x0046": "TLS_DH_anon_WITH_CAMELLIA_128_CBC_SHA",
+ "0x0089": "TLS_DH_anon_WITH_CAMELLIA_256_CBC_SHA",
+ "0x001B": "TLS_DH_anon_WITH_3DES_EDE_CBC_SHA",
+ "0x001A": "TLS_DH_anon_WITH_DES_CBC_SHA",
+ "0x0019": "TLS_DH_anon_EXPORT_WITH_DES40_CBC_SHA",
+ "0x0017": "TLS_DH_anon_EXPORT_WITH_RC4_40_MD5",
+ "0x0015": "TLS_DHE_RSA_WITH_DES_CBC_SHA",
+ "0x0006": "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5",
+ "0xC02D": "TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256",
+ "0xC02E": "TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384",
+ "0xC031": "TLS_ECDH_RSA_WITH_AES_128_GCM_SHA256",
+ "0xC032": "TLS_ECDH_RSA_WITH_AES_256_GCM_SHA384",
+ "0xC025": "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA256",
+ "0xC026": "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA384",
+ "0xC029": "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA256",
+ "0xC02A": "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA384",
+ "0xC004": "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA",
+ "0xC005": "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA",
+ "0xC00E": "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA",
+ "0xC00F": "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA",
+ "0xC003": "TLS_ECDH_ECDSA_WITH_3DES_EDE_CBC_SHA",
+ "0xC00D": "TLS_ECDH_RSA_WITH_3DES_EDE_CBC_SHA"
 }).map(([k, v]) => [Number(k), v]));
 
-// insertion order matters: it is the order offered in ClientHello
-export const SIG_SCHEMES = new Map([[2308, "mldsa44"], [2309, "mldsa65"], [2310, "mldsa87"], [1027, "ecdsa_secp256r1_sha256"], [1283, "ecdsa_secp384r1_sha384"], [1539, "ecdsa_secp521r1_sha512"], [2055, "ed25519"], [2056, "ed448"], [2052, "rsa_pss_rsae_sha256"], [2053, "rsa_pss_rsae_sha384"], [2054, "rsa_pss_rsae_sha512"], [2057, "rsa_pss_pss_sha256"], [2058, "rsa_pss_pss_sha384"], [2059, "rsa_pss_pss_sha512"], [1025, "rsa_pkcs1_sha256"], [1281, "rsa_pkcs1_sha384"], [1537, "rsa_pkcs1_sha512"], [771, "ecdsa_sha224"], [769, "rsa_pkcs1_sha224"], [515, "ecdsa_sha1"], [513, "rsa_pkcs1_sha1"], [514, "dsa_sha1"]]);
+// insertion order matters: it is the order offered in ClientHello. SLH-DSA comes last because
+// browsers do not offer it: a server with a second certificate should show us that one.
+export const SIG_SCHEMES = new Map([[2308, "mldsa44"], [2309, "mldsa65"], [2310, "mldsa87"], [1027, "ecdsa_secp256r1_sha256"], [1283, "ecdsa_secp384r1_sha384"], [1539, "ecdsa_secp521r1_sha512"], [2055, "ed25519"], [2056, "ed448"], [2052, "rsa_pss_rsae_sha256"], [2053, "rsa_pss_rsae_sha384"], [2054, "rsa_pss_rsae_sha512"], [2057, "rsa_pss_pss_sha256"], [2058, "rsa_pss_pss_sha384"], [2059, "rsa_pss_pss_sha512"], [1025, "rsa_pkcs1_sha256"], [1281, "rsa_pkcs1_sha384"], [1537, "rsa_pkcs1_sha512"], [771, "ecdsa_sha224"], [769, "rsa_pkcs1_sha224"], [515, "ecdsa_sha1"], [513, "rsa_pkcs1_sha1"], [514, "dsa_sha1"], [2321, "slhdsa_sha2_128s"], [2322, "slhdsa_sha2_128f"], [2323, "slhdsa_sha2_192s"], [2324, "slhdsa_sha2_192f"], [2325, "slhdsa_sha2_256s"], [2326, "slhdsa_sha2_256f"], [2327, "slhdsa_shake_128s"], [2328, "slhdsa_shake_128f"], [2329, "slhdsa_shake_192s"], [2330, "slhdsa_shake_192f"], [2331, "slhdsa_shake_256s"], [2332, "slhdsa_shake_256f"]]);
 
 export const PQ_OIDS = {
  "2.16.840.1.101.3.4.3.17": "ML-DSA-44",
@@ -233,6 +272,21 @@ export const PQ_OIDS = {
  "2.16.840.1.101.3.4.3.29": "SLH-DSA-SHAKE-192f",
  "2.16.840.1.101.3.4.3.30": "SLH-DSA-SHAKE-256s",
  "2.16.840.1.101.3.4.3.31": "SLH-DSA-SHAKE-256f",
+ "2.16.840.1.101.3.4.3.32": "HashML-DSA-44",
+ "2.16.840.1.101.3.4.3.33": "HashML-DSA-65",
+ "2.16.840.1.101.3.4.3.34": "HashML-DSA-87",
+ "2.16.840.1.101.3.4.3.35": "HashSLH-DSA-SHA2-128s",
+ "2.16.840.1.101.3.4.3.36": "HashSLH-DSA-SHA2-128f",
+ "2.16.840.1.101.3.4.3.37": "HashSLH-DSA-SHA2-192s",
+ "2.16.840.1.101.3.4.3.38": "HashSLH-DSA-SHA2-192f",
+ "2.16.840.1.101.3.4.3.39": "HashSLH-DSA-SHA2-256s",
+ "2.16.840.1.101.3.4.3.40": "HashSLH-DSA-SHA2-256f",
+ "2.16.840.1.101.3.4.3.41": "HashSLH-DSA-SHAKE-128s",
+ "2.16.840.1.101.3.4.3.42": "HashSLH-DSA-SHAKE-128f",
+ "2.16.840.1.101.3.4.3.43": "HashSLH-DSA-SHAKE-192s",
+ "2.16.840.1.101.3.4.3.44": "HashSLH-DSA-SHAKE-192f",
+ "2.16.840.1.101.3.4.3.45": "HashSLH-DSA-SHAKE-256s",
+ "2.16.840.1.101.3.4.3.46": "HashSLH-DSA-SHAKE-256f",
  "1.2.840.113549.1.9.16.3.17": "HSS/LMS",
  "1.3.6.1.5.5.7.6.34": "XMSS",
  "1.3.6.1.5.5.7.6.35": "XMSS^MT",

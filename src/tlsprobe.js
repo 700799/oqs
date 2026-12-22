@@ -11,12 +11,13 @@ import { ALERTS, SIG_SCHEMES, describeCipher } from './registry.js';
 import { Reader, Stream, ascii, concat, equal, fromHex, random, u16, vec } from './bytes.js';
 
 export const HRR_RANDOM = fromHex('cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c');
+const DOWNGRADE_MARKER = fromHex('444f574e47524401');           // "DOWNGRD" 0x01
 const REC_ALERT = 0x15, REC_HANDSHAKE = 0x16;
 const IP_RE = /^(\d{1,3}\.){3}\d{1,3}$|:/;
 
 export const ext = (type, data) => concat(u16(type), u16(data.length), data);
 export const sniExt = (host) => ext(0, vec(concat(Uint8Array.of(0), vec(ascii(host), 2)), 2));
-export const sigAlgsExt = () => ext(13, vec(concat(...[...SIG_SCHEMES.keys()].map(u16)), 2));
+export const sigAlgsExt = (schemes = [...SIG_SCHEMES.keys()]) => ext(13, vec(concat(...schemes.map(u16)), 2));
 export const alpnExt = (protocols) => ext(16, vec(concat(...protocols.map((p) => vec(ascii(p), 1))), 2));
 export const isIp = (host) => IP_RE.test(host);
 
@@ -52,13 +53,16 @@ export function buildClientHello(host, legacyVersion, ciphers, { groups = null, 
 
 export function newResult() {
   return { status: 'error', error: null, alert: null, version: null, cipher: null, hrr: false, group: null,
-    certs: [], kexCurve: null, dhBits: null, kexSig: null, alpn: null, get ok() { return this.status === 'hello'; } };
+    marker: false, certs: [], kexCurve: null, kexPublic: null, dhBits: null, kexSig: null, alpn: null, get ok() { return this.status === 'hello'; } };
 }
 
 export function parseServerHello(body, res) {
   const r = new Reader(body);
   res.version = r.u16();
-  res.hrr = equal(r.bytes(32), HRR_RANDOM);
+  const serverRandom = r.bytes(32);
+  res.hrr = equal(serverRandom, HRR_RANDOM);
+  // A TLS 1.3 server that ends up in TLS 1.2 must say so here (RFC 8446 section 4.1.3).
+  res.marker = equal(serverRandom.subarray(24), DOWNGRADE_MARKER);
   r.vec(1);
   res.cipher = r.u16();
   r.skip(1);
@@ -84,12 +88,13 @@ function parseServerKeyExchange(body, res) {
     if (kex === 'ECDHE') {
       if (r.u8() !== 3) return;                              // named_curve
       res.kexCurve = r.u16();
-      r.vec(1);
+      res.kexPublic = r.vec(1).slice();
     } else if (kex === 'DHE') {
       let prime = r.vec(2);
       while (prime.length && prime[0] === 0) prime = prime.subarray(1);
       res.dhBits = prime.length ? prime.length * 8 - (8 - (32 - Math.clz32(prime[0]))) : 0;
-      r.vec(2); r.vec(2);                                    // g, Ys
+      r.vec(2);                                              // g
+      res.kexPublic = r.vec(2).slice();                      // Ys
     } else return;
     if (res.version === 0x0303 && r.left >= 2) res.kexSig = r.u16();
   } catch { /* partial parse is fine */ }

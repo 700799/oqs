@@ -1,6 +1,7 @@
 """Certificate parsing and quantum classification."""
 
 import hashlib
+from datetime import datetime, timezone
 
 from cryptography import x509
 from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, rsa
@@ -99,6 +100,29 @@ def describe(der):
         "san_count": len(sans),
         "sha256": hashlib.sha256(der).hexdigest(),
     }
+
+
+def _name_matches(host, names):
+    host = host.lower()
+    for name in names:
+        name = str(name).lower()
+        if name == host or (name.startswith("*.") and "." in host and host.split(".", 1)[1] == name[2:]):
+            return True
+    return False
+
+
+def problem(leaf, host):
+    """What is wrong with a described certificate without looking at who issued it, or None."""
+    now = datetime.now(timezone.utc)
+    if leaf["self_signed"]:
+        return "self-signed certificate"
+    if datetime.fromisoformat(leaf["not_after"]) < now:
+        return "certificate has expired"
+    if datetime.fromisoformat(leaf["not_before"]) > now:
+        return "certificate is not yet valid"
+    if not _name_matches(host, leaf["san"] or ([leaf["subject_cn"]] if leaf["subject_cn"] else [])):
+        return "certificate is not valid for %s" % host
+    return None
 
 
 def describe_chain(ders):

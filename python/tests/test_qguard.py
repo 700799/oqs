@@ -14,13 +14,16 @@ import unittest
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from qguard import assess, registry, tls13, tlsprobe
+from qguard import assess, certinfo, quicprobe, registry, tls13, tlsprobe
+from qguard import scan as scan_module
 from qguard.__main__ import main
 from qguard.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target, target_key
 
 HAVE_MLKEM = ssl.OPENSSL_VERSION_INFO >= (3, 5)
+needs_mlkem = unittest.skipUnless(HAVE_MLKEM and tls13.SUPPORTED, "needs ML-KEM in OpenSSL and in cryptography")
 
 
 def make_cert(directory):
@@ -43,8 +46,8 @@ def make_cert(directory):
 class LoopbackServer:
     """Minimal threaded TLS server answering every request with a canned HTTP reply."""
 
-    def __init__(self, pem, configure=None, smtp=False):
-        self.smtp = smtp
+    def __init__(self, pem, configure=None, smtp=False, alt_svc='h3=":443"'):
+        self.smtp, self.alt_svc = smtp, alt_svc
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(pem)
         if configure:
@@ -77,8 +80,9 @@ class LoopbackServer:
             with self.ctx.wrap_socket(conn, server_side=True) as tls:
                 if tls.recv(4096):
                     tls.sendall(b"HTTP/1.1 200 OK\r\nServer: nginx/1.27\r\n"
-                                b"Strict-Transport-Security: max-age=600\r\nAlt-Svc: h3=\":443\"\r\n"
-                                b"Content-Length: 0\r\n\r\n")
+                                b"Strict-Transport-Security: max-age=600\r\nAlt-Svc: "
+                                + (self.alt_svc % self.port if "%d" in self.alt_svc else self.alt_svc).encode()
+                                + b"\r\nContent-Length: 0\r\n\r\n")
         except (OSError, ssl.SSLError):
             pass
         finally:
@@ -87,6 +91,175 @@ class LoopbackServer:
     def close(self):
         self.alive = False
         self.sock.close()
+
+
+class FaultyProxy:
+    """A TCP proxy in front of a healthy TLS server that misbehaves in one way:
+
+    reads-once   gives up unless the whole ClientHello is in the first read
+    drops-large  hangs up on any ClientHello over 1000 bytes
+    lossy        drops each small hello the first time and every other large one
+    late         drops the first two hellos over 1000 bytes, then behaves
+    bad-kem      damages the server's ML-KEM ciphertext
+    no-marker    erases the TLS 1.3 downgrade marker
+    reuse        always presents the same X25519 key in TLS 1.2
+    """
+
+    def __init__(self, port, fault):
+        self.target, self.fault, self.seen, self.large = port, fault, set(), 0
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    @staticmethod
+    def _whole(data):
+        return len(data) >= 5 and len(data) >= 5 + struct.unpack("!H", data[3:5])[0]
+
+    def _refuse(self, hello):
+        if self.fault == "drops-large":
+            return len(hello) > 1000
+        if self.fault == "late":
+            self.large += len(hello) > 1000
+            return len(hello) > 1000 and self.large <= 2
+        if self.fault != "lossy":
+            return False
+        if len(hello) > 1000:
+            self.large += 1
+            return self.large % 2 == 1
+        known = hello in self.seen
+        self.seen.add(hello)
+        return not known
+
+    def _damage(self, record):
+        record = bytearray(record)
+        if record[0] != 0x16 or record[5] != 2:
+            return record
+        if self.fault == "bad-kem" and struct.unpack("!H", record[3:5])[0] > 1000:
+            record[500] ^= 1
+        if self.fault == "no-marker" and record[35:42] == b"DOWNGRD":
+            record[35:43] = b"\x07" * 8
+        at = record.find(b"\x03\x00\x1d\x20") if self.fault == "reuse" else -1
+        if at > 0:
+            record[at + 4:at + 36] = b"\x09" * 32
+        return record
+
+    def _handle(self, client):
+        def pump(source, sink):
+            try:
+                while data := source.recv(16384):
+                    sink.sendall(data)
+            except OSError:
+                pass
+            for end in (source, sink):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        with client:
+            try:
+                hello = b""
+                while not self._whole(hello):
+                    chunk = client.recv(16384)
+                    hello += chunk
+                    if not chunk or (self.fault == "reads-once" and not self._whole(hello)):
+                        return
+                if self._refuse(hello):
+                    return
+                with socket.create_connection(("127.0.0.1", self.target)) as server:
+                    server.sendall(hello)
+                    reply = b""
+                    while not self._whole(reply):
+                        chunk = server.recv(16384)
+                        if not chunk:
+                            return
+                        reply += chunk
+                    client.sendall(self._damage(reply))
+                    back = threading.Thread(target=pump, args=(client, server), daemon=True)
+                    back.start()
+                    pump(server, client)
+                    back.join(5)
+            except OSError:
+                pass
+
+    def close(self):
+        self.sock.close()
+
+
+class FakeQUIC:
+    """Answers any Initial packet with a HelloRetryRequest for `group`. mode: retry, refuse or silent."""
+
+    def __init__(self, port, group, mode=None):
+        self.group, self.mode, self.scid = group, mode, os.urandom(8)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", port))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                data, peer = self.sock.recvfrom(4096)
+            except OSError:
+                return
+            if self.mode != "silent" and len(data) >= 1200:
+                self.sock.sendto(self._answer(data), peer)
+
+    def _answer(self, data):
+        dcid = data[6:6 + data[5]]
+        at = 6 + data[5]
+        client, token = data[at + 1:at + 1 + data[at]], data[at + 1 + data[at]]
+        ids = bytes([len(client)]) + client + bytes([len(self.scid)]) + self.scid
+        if self.mode == "retry" and not token:
+            return b"\xf0" + struct.pack("!I", 1) + ids + b"token" + bytes(16)
+        exts = struct.pack("!HHHHHH", 43, 2, 0x0304, 51, 2, self.group)
+        body = b"\x03\x03" + tlsprobe.HRR_RANDOM + b"\x00\x13\x01\x00" + struct.pack("!H", len(exts)) + exts
+        crypt, ack = b"\x02" + len(body).to_bytes(3, "big") + body, b"\x02\x00\x00\x00\x00"
+        frames = ack + (b"\x1c\x41\x28\x00\x00" if self.mode == "refuse" else      # out of order on purpose
+                        bytes([6, 20, len(crypt) - 20]) + crypt[20:] + bytes([6, 0, 20]) + crypt[:20])
+        head = b"\xc1" + struct.pack("!I", 1) + ids + b"\x00" + struct.pack("!HH", 0x4000 | (2 + len(frames) + 16), 7)
+        keys = quicprobe.InitialKeys(dcid, "server")
+        packet = bytearray(head + keys.aead.encrypt(keys.nonce(7), frames, head))
+        mask = keys.mask(bytes(packet[len(head) + 2:len(head) + 18]))
+        packet[0] ^= mask[0] & 0x0F
+        packet[len(head) - 2] ^= mask[1]
+        packet[len(head) - 1] ^= mask[2]
+        return bytes(packet)
+
+    def close(self):
+        self.sock.close()
+
+
+class QUICTests(unittest.TestCase):
+    def test_rfc9001_server_packet(self):
+        packet = bytes.fromhex(
+            "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f"
+            "5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795"
+            "d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee")
+        chunks, res = {}, tlsprobe.ProbeResult()
+        quicprobe.read_datagram(packet, bytes.fromhex("8394c8f03e515708"), chunks)
+        tlsprobe._parse_server_hello(chunks[0][4:], res)
+        self.assertEqual((res.version, res.cipher, res.group), (0x0304, 0x1301, 0x001D))
+
+    def test_group_over_quic(self):
+        def ask(group, mode=None):
+            server = FakeQUIC(0, group, mode)
+            try:
+                return quicprobe.probe("127.0.0.1", server.port, "localhost", [0x11EC, 0x1D], 0.3)
+            finally:
+                server.close()
+        self.assertEqual(ask(0x11EC), (0x11EC, None))
+        self.assertEqual(ask(0x1D, "retry"), (0x1D, None))              # address validation first
+        self.assertEqual(ask(0x1D, "refuse"), (None, "alert: handshake_failure"))
+        self.assertEqual(ask(0x1D, "silent"), (None, "no answer"))
 
 
 class ParsingTests(unittest.TestCase):
@@ -157,6 +330,17 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(registry.pq_oid_name("2.16.840.1.101.3.4.3.18"), "ML-DSA-65")
         self.assertIsNone(registry.pq_oid_name("1.2.840.113549.1.1.11"))
 
+    def test_registry_additions(self):
+        self.assertEqual(registry.group_kind(0x11EE), "pq-hybrid")                        # curveSM2MLKEM768
+        self.assertEqual(registry.pq_oid_name("2.16.840.1.101.3.4.3.46"), "HashSLH-DSA-SHAKE-256f")
+        # A server with only an SLH-DSA certificate can answer us, but one with a second certificate shows that instead.
+        self.assertEqual(list(registry.SIG_SCHEMES.values())[-1], "slhdsa_shake_256f")
+        ecdh = registry.describe_cipher(0xC031)
+        self.assertEqual((ecdh["kex"], ecdh["forward_secrecy"]), ("static ECDH", False))
+        self.assertEqual(registry.describe_cipher(0xC010)["weak"], ["no encryption"])
+        self.assertEqual(registry.describe_cipher(0x00A7)["weak"], ["unauthenticated"])
+        self.assertEqual(registry.describe_cipher(0x0006)["encryption"], "export-grade")
+
     def test_fingerprint(self):
         self.assertEqual(fingerprint_stack({"server": "cloudflare", "cf-ray": "x"}), ["Cloudflare"])
         self.assertEqual(fingerprint_stack({"server": "nginx/1.27"}), ["nginx"])
@@ -224,19 +408,44 @@ def name_list(names):
     return struct.pack("!I", len(data)) + data
 
 
+def ssh_string(data):
+    return struct.pack("!I", len(data)) + data
+
+
+def mpint(n):
+    return ssh_string(n.to_bytes(n.bit_length() // 8 + 1, "big"))
+
+
 class FakeSSH:
+    """Sends a banner and a KEXINIT, and completes mlkem768x25519-sha256 with a signed reply.
+    fault: "secret" (computes a different shared secret) or "close" (hangs up when the exchange starts)."""
+
     def __init__(self, banner, kex=(), host_keys=("ssh-ed25519",), ciphers=("aes256-gcm@openssh.com",),
-                 macs=("hmac-sha2-256",)):
+                 macs=("hmac-sha2-256",), client_ciphers=None, client_macs=None, rsa_bits=2048, fault=None):
+        self.banner, self.fault = banner.encode(), fault
         payload = b"\x14" + bytes(16)
-        for names in (kex, host_keys, ciphers, ciphers, macs, macs, ["none"], ["none"], [], []):
+        for names in (kex, host_keys, client_ciphers or ciphers, ciphers, client_macs or macs, macs, ["none"], ["none"], [], []):
             payload += name_list(names)
-        payload += b"\x00" + bytes(4)
-        pad = 8 - (len(payload) + 5) % 8 + 4
-        self.reply = (b"Welcome\r\n" + banner.encode() + b"\r\n"
-                      + struct.pack("!IB", len(payload) + pad + 1, pad) + payload + bytes(pad))
+        self.init = payload + b"\x00" + bytes(4)
+        self.key = (rsa.generate_private_key(65537, rsa_bits) if host_keys[0].startswith("rsa") else
+                    ec.generate_private_key(ec.SECP256R1()) if host_keys[0].startswith("ecdsa") else
+                    ed25519.Ed25519PrivateKey.generate())
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._serve, daemon=True).start()
+
+    @staticmethod
+    def _packet(payload):
+        pad = 8 - (len(payload) + 5) % 8 + 4
+        return struct.pack("!IB", len(payload) + pad + 1, pad) + payload + bytes(pad)
+
+    @staticmethod
+    def _read(stream):
+        head = stream.read(5)
+        if len(head) < 5:
+            raise OSError("closed")
+        length, pad = struct.unpack("!IB", head)
+        return stream.read(length - 1)[:length - 1 - pad]
 
     def _serve(self):
         while True:
@@ -244,13 +453,43 @@ class FakeSSH:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with conn:
-                conn.sendall(self.reply)
+            with conn, conn.makefile("rb") as stream:
                 conn.settimeout(2)
                 try:
-                    conn.recv(256)
-                except OSError:
+                    conn.sendall(b"Welcome\r\n" + self.banner + b"\r\n" + self._packet(self.init))
+                    client = stream.readline().strip()
+                    client_init, first = self._read(stream), self._read(stream)
+                    if self.fault != "close":
+                        conn.sendall(self._packet(self._reply(client, client_init, first[5:])))
+                        stream.read(1)
+                except (OSError, struct.error):
                     pass
+
+    def _sign(self, digest):
+        """(host key blob, signature blob)"""
+        public = self.key.public_key()
+        if isinstance(self.key, rsa.RSAPrivateKey):
+            n = public.public_numbers()
+            return (ssh_string(b"ssh-rsa") + mpint(n.e) + mpint(n.n),
+                    ssh_string(b"rsa-sha2-512") + ssh_string(self.key.sign(digest, padding.PKCS1v15(), hashes.SHA512())))
+        if isinstance(self.key, ec.EllipticCurvePrivateKey):
+            point = public.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+            r, s = decode_dss_signature(self.key.sign(digest, ec.ECDSA(hashes.SHA256())))
+            name = ssh_string(b"ecdsa-sha2-nistp256")
+            return name + ssh_string(b"nistp256") + ssh_string(point), name + ssh_string(mpint(r) + mpint(s))
+        return (ssh_string(b"ssh-ed25519") + ssh_string(public.public_bytes_raw()),
+                ssh_string(b"ssh-ed25519") + ssh_string(self.key.sign(digest)))
+
+    def _reply(self, client, client_init, sent):
+        shared, ciphertext = tls13.mlkem.MLKEM768PublicKey.from_public_bytes(sent[:1184]).encapsulate()
+        mine = x25519.X25519PrivateKey.generate()
+        exchanged = mine.exchange(x25519.X25519PublicKey.from_public_bytes(sent[1184:]))
+        reply = ciphertext + mine.public_key().public_bytes_raw()
+        secret = hashlib.sha256((os.urandom(32) if self.fault == "secret" else shared) + exchanged).digest()
+        blob = self._sign(b"")[0]
+        digest = hashlib.sha256(b"".join(map(ssh_string, (
+            client, self.banner, client_init, self.init, blob, sent, reply, secret)))).digest()
+        return b"\x1f" + ssh_string(blob) + ssh_string(reply) + ssh_string(self._sign(digest)[1])
 
     def scan(self):
         try:
@@ -279,6 +518,36 @@ class SSHTests(unittest.TestCase):
                     ciphers=["aes128-cbc", "3des-cbc"], macs=["hmac-md5"]).scan()
         self.assertEqual(r["assessment"]["grade"], "D")
         r = FakeSSH("SSH-2.0-x", kex=["sntrup761x25519-sha512"], ciphers=["arcfour", "aes256-ctr"]).scan()
+        self.assertEqual(r["assessment"]["grade"], "F")
+        self.assertEqual(r["assessment"]["verdict"], "Insecure today")
+
+    @unittest.skipUnless(tls13.SUPPORTED, "needs ML-KEM in cryptography")
+    def test_real_key_exchange(self):
+        kex = ["mlkem768x25519-sha256", "curve25519-sha256"]
+        for algorithm, kind, bits in (("ssh-ed25519", "ssh-ed25519", 256), ("rsa-sha2-512", "ssh-rsa", 2048),
+                                      ("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", 256)):
+            r = FakeSSH("SSH-2.0-OpenSSH_10.0", kex=kex, host_keys=[algorithm]).scan()
+            self.assertEqual(r["ssh"]["pq_handshake"], {"method": kex[0], "verified": True, "host_key": kind,
+                                                        "host_key_bits": bits, "error": None})
+            self.assertEqual(r["assessment"]["grade"], "A")
+        self.assertTrue(FakeSSH("SSH-2.0-odd  ", kex=kex).scan()["ssh"]["pq_handshake"]["verified"])  # blanks are signed too
+        r = FakeSSH("SSH-2.0-x", kex=kex, fault="secret").scan()
+        self.assertIn("shared secrets differ", r["ssh"]["pq_handshake"]["error"])
+        self.assertEqual((r["assessment"]["grade"], r["assessment"]["features"][0]["status"]), ("B", "partial"))
+        self.assertEqual(r["assessment"]["verdict"], "Partly quantum-safe")
+        r = FakeSSH("SSH-2.0-x", kex=kex, fault="close").scan()
+        self.assertEqual((r["ssh"]["pq_handshake"]["verified"], r["assessment"]["grade"]), (False, "B"))
+        r = FakeSSH("SSH-2.0-x", kex=kex, host_keys=["ssh-mldsa44-ed25519"]).scan()       # cannot be checked: no penalty
+        self.assertEqual((r["ssh"]["pq_handshake"]["verified"], r["assessment"]["grade"]), (None, "A+"))
+        r = FakeSSH("SSH-2.0-x", kex=kex, host_keys=["rsa-sha2-512"], rsa_bits=1024).scan()
+        self.assertEqual(r["assessment"]["grade"], "B")
+        self.assertIn("RSA host key below 2048 bits (1024)", [f["title"] for f in r["assessment"]["findings"]])
+
+    def test_both_directions(self):
+        r = FakeSSH("SSH-2.0-x", kex=["curve25519-sha256"], client_ciphers=["aes256-gcm@openssh.com", "arcfour"],
+                    client_macs=["hmac-md5"]).scan()
+        self.assertEqual([c["name"] for c in r["ssh"]["ciphers"]], ["aes256-gcm@openssh.com", "arcfour"])
+        self.assertEqual([m["weak"] for m in r["ssh"]["macs"]], ["", "MD5"])
         self.assertEqual(r["assessment"]["grade"], "F")
 
     def test_ssh1_and_not_ssh(self):
@@ -420,6 +689,12 @@ class IKETests(unittest.TestCase):
         self.assertTrue(r["ike"]["accepts_3des"])
         self.assertEqual(r["assessment"]["grade"], "D")
 
+    def test_groups_from_untrusted_parameters(self):
+        for group, name in ((1, "modp768"), (22, "modp1024s160")):
+            r = FakeIKE(groups=(31, group)).scan()
+            self.assertEqual([g["name"] for g in r["ike"]["groups"] if g["supported"]], ["curve25519", name])
+            self.assertEqual(r["assessment"]["grade"], "D")
+
     def test_ikev1_and_silence(self):
         r = FakeIKE(version=0x10).scan()
         self.assertEqual((r["ike"]["ike_version"], r["assessment"]["grade"]), ("IKEv1", "D"))
@@ -528,6 +803,112 @@ class GradingTests(unittest.TestCase):
         self.assertEqual(c["findings"][0]["severity"], "bad")
 
 
+class BrowserViewTests(unittest.TestCase):
+    """What browsers really get, and keys that are breakable without a quantum computer."""
+
+    CLIENT = {"version": "TLS 1.3", "group": "X25519MLKEM768", "kind": "pq-hybrid", "large_hello": "ok", "error": None}
+    CLASSICAL = dict(CLIENT, group="x25519", kind="classical")
+    H3 = {"port": 443, "group": "X25519MLKEM768", "kind": "pq-hybrid", "error": None}
+
+    def look(self, tls12=None, cert=None, ca=None, **changes):
+        r = fake_result(groups=(0x11EC, 0x11ED, 0x001D), default=0x11EC)
+        r.update(address="192.0.2.1", modern_client=self.CLIENT, key_reuse=False, other_addresses=None, http3=self.H3,
+                 http={"status": 200, "hsts": "x", "http3": True})
+        r["tls12"].update({"downgrade_marker": True, "curves": ["x25519"], "kex_signature": "rsa_pss_rsae_sha256"}, **tls12 or {})
+        chain = r["certificate"]["chain"]
+        if ca is not None:
+            chain.append(dict(chain[0], subject_cn="CA", **ca))
+        chain[0].update(cert or {})
+        r["tls13"].update(changes.pop("tls13", {}))
+        r.update(changes)
+        a = assess.assess(r)
+        return (a["grade"], [f["title"] for f in a["findings"] if f["severity"] in ("warn", "bad")],
+                {f["id"]: f["status"] for f in a["features"]})
+
+    def test_healthy(self):
+        grade, titles, status = self.look()
+        self.assertEqual((grade, titles), ("A", []))
+        self.assertEqual((status["pq_default"], status["large_hello"], status["http3_pq"]), ("partial", "yes", "yes"))
+
+    def test_browsers_not_reached(self):
+        grade, titles, _ = self.look(modern_client=self.CLASSICAL)
+        self.assertEqual((grade, titles), ("B", ["Server prefers a classical group"]))
+        only_1024 = {"groups": [{"name": "SecP384r1MLKEM1024", "kind": "pq-hybrid", "supported": True}],
+                     "selected_pq_first": "SecP384r1MLKEM1024"}
+        grade, titles, status = self.look(modern_client=self.CLASSICAL, tls13=only_1024)
+        self.assertEqual((grade, titles), ("B", ["Current browsers get a classical key exchange"]))
+        self.assertEqual((status["cnsa2"], status["pq_default"]), ("yes", "no"))
+        refused = {"version": None, "group": None, "kind": None, "large_hello": "ok", "error": "alert: handshake_failure"}
+        self.assertEqual(self.look(modern_client=refused)[:2], ("B", ["Current browsers cannot connect"]))
+        unknown = dict(refused, large_hello=None, error="timeout")                         # not measured: no penalty
+        self.assertEqual(self.look(modern_client=unknown)[:2], ("A", []))
+
+    def test_large_hello(self):
+        for value, title, status in (("split", "Breaks when the ClientHello arrives in pieces", "partial"),
+                                     ("size", "Rejects a ClientHello with an ML-KEM key share", "no")):
+            grade, titles, features = self.look(modern_client=dict(self.CLIENT, large_hello=value))
+            self.assertEqual((grade, titles, features["large_hello"]), ("B", [title], status))
+
+    def test_http3_and_other_addresses(self):
+        classical = dict(self.H3, group="x25519", kind="classical")
+        self.assertEqual(self.look(http3=classical)[:2], ("B", ["Post-quantum protection is lost over HTTP/3"]))
+        silent = dict(self.H3, group=None, kind=None, error="no answer")
+        self.assertEqual(self.look(http3=silent)[:2], ("A", []))
+        other = {"address": "192.0.2.2", "answered": True, "group": "x25519", "kind": "classical", "error": None}
+        self.assertEqual(self.look(other_addresses=[other])[:2], ("B", ["Server addresses are set up differently"]))
+        gone = dict(other, answered=False, group=None, kind=None)                          # unreachable says nothing
+        self.assertEqual(self.look(other_addresses=[gone])[0], "A")
+
+    def test_verdict_is_about_the_visitors(self):
+        def verdict(**kw):
+            r = fake_result(groups=(0x11EC, 0x001D), default=0x11EC)
+            r.update(address="192.0.2.1", modern_client=self.CLIENT, http3=None, other_addresses=None, key_reuse=False)
+            r["tls13"].update(kw.pop("tls13", {}))
+            r.update(kw)
+            a = assess.assess(r)
+            self.assertEqual(a["grade"], "B")
+            return a["verdict"], a["summary"]
+        failed = {"pq_handshake": {"group": "X25519MLKEM768", "verified": False, "error": "x"}}
+        for kw, words in ((dict(modern_client=dict(self.CLIENT, large_hello="size")), "offered but does not complete"),
+                          (dict(tls13=failed), "offered but does not complete"),
+                          (dict(modern_client=self.CLASSICAL), "browsers get a classical one"),
+                          (dict(http3=dict(self.H3, group="x25519", kind="classical")), "stay classical")):
+            name, summary = verdict(**kw)
+            self.assertEqual(name, "Partly quantum-safe")
+            self.assertIn(words, summary)
+        self.assertEqual(verdict(modern_client=dict(self.CLIENT, large_hello="split"))[0], "Quantum-safe key exchange")
+
+    def test_warnings_without_grade_change(self):
+        self.assertEqual(self.look(key_reuse=True)[:2], ("A", ["Key exchange keys are reused"]))
+        self.assertEqual(self.look(tls12={"downgrade_marker": False})[:2], ("A", ["Downgrade protection is missing"]))
+        groups = [{"name": "X25519MLKEM768", "kind": "pq-hybrid", "supported": True, "verified": True},
+                  {"name": "SecP384r1MLKEM1024", "kind": "pq-hybrid", "supported": True, "verified": False}]
+        grade, titles, status = self.look(tls13={"groups": groups})
+        self.assertEqual((grade, titles, status["pq_kex"]), ("A", ["Advertised but not working: SecP384r1MLKEM1024"], "partial"))
+
+    def test_classically_breakable_keys(self):
+        for expected, kw in (("A", dict(tls12={"dh_bits": 2048})), ("B", dict(tls12={"dh_bits": 1024})),
+                             ("F", dict(tls12={"dh_bits": 512})), ("B", dict(cert={"key_bits": 1024})),
+                             ("F", dict(cert={"key_bits": 512})),
+                             ("B", dict(cert={"signature_algorithm": "sha1WithRSAEncryption"})),
+                             ("B", dict(ca={"key_bits": 1024})),
+                             ("A", dict(ca={"signature_algorithm": "sha1WithRSAEncryption", "self_signed": True})),
+                             ("B", dict(tls12={"ciphers": [registry.describe_cipher(0x009D)]})),
+                             ("A", dict(tls12={"ciphers": [registry.describe_cipher(c) for c in (0xC030, 0x009D)]}))):
+            self.assertEqual(self.look(**kw)[0], expected, kw)
+
+    def test_certificate_problem(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        day = datetime.timedelta(days=1)
+        leaf = {"self_signed": False, "not_before": (now - day).isoformat(), "not_after": (now + day).isoformat(),
+                "san": ["*.example.com"], "subject_cn": None}
+        self.assertIsNone(certinfo.problem(leaf, "www.example.com"))
+        self.assertEqual(certinfo.problem(leaf, "a.b.example.com"), "certificate is not valid for a.b.example.com")
+        self.assertEqual(certinfo.problem(dict(leaf, self_signed=True), "www.example.com"), "self-signed certificate")
+        self.assertEqual(certinfo.problem(dict(leaf, not_after=(now - day).isoformat()), "www.example.com"),
+                         "certificate has expired")
+
+
 class LoopbackTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -580,7 +961,7 @@ class LoopbackTests(unittest.TestCase):
         else:
             self.assertEqual(r["assessment"]["key_exchange"], "classical")
 
-    @unittest.skipUnless(HAVE_MLKEM and tls13.SUPPORTED, "needs ML-KEM in OpenSSL and in cryptography")
+    @needs_mlkem
     def test_post_quantum_handshake(self):
         """A real key exchange: decrypting the reply proves both sides derived the same secret.
         Python's ssl module cannot pin a server to the other ML-KEM groups, so only the default is tested here."""
@@ -596,6 +977,129 @@ class LoopbackTests(unittest.TestCase):
                 tls13.handshake("127.0.0.1", server.port, "localhost", 0x11EC, timeout=5)
         finally:
             server.close()
+
+    def faulty(self, fault):
+        """Scan a healthy server through a proxy with one fault."""
+        server = LoopbackServer(self.pem)
+        proxy = FaultyProxy(server.port, fault)
+        try:
+            return Scanner("localhost", proxy.port, timeout=3, allow_private=True).run()
+        finally:
+            proxy.close()
+            server.close()
+
+    @staticmethod
+    def titles(result):
+        return [f["title"] for f in result["assessment"]["findings"]]
+
+    @needs_mlkem
+    def test_large_hello_faults(self):
+        r = self.faulty("reads-once")
+        self.assertEqual((r["modern_client"]["large_hello"], r["tls13"]["pq_handshake"]["verified"]), ("split", True))
+        self.assertIn("Breaks when the ClientHello arrives in pieces", self.titles(r))
+        r = self.faulty("drops-large")
+        self.assertEqual((r["modern_client"]["large_hello"], r["tls13"]["pq_handshake"]["verified"]), ("size", False))
+        self.assertIn("Rejects a ClientHello with an ML-KEM key share", self.titles(r))
+
+    @needs_mlkem
+    def test_lossy_connection_is_not_blamed(self):
+        self.assertEqual(self.faulty("late")["modern_client"]["large_hello"], "ok")       # two failures, then it works
+        lossy, clean = self.faulty("lossy"), self.scan()
+        for r in (lossy, clean):
+            self.assertEqual(r["modern_client"], BrowserViewTests.CLIENT)
+        for part in (self.supported, lambda r: [g["name"] for g in r["tls13"]["groups"] if g["supported"]],
+                     lambda r: len(r["tls13"]["ciphers"]), lambda r: len(r["tls12"]["ciphers"]),
+                     lambda r: r["tls12"]["curves"], lambda r: r["tls13"]["pq_handshake"], lambda r: r["certificate"]["trusted"]):
+            self.assertEqual(part(lossy), part(clean))
+
+    def test_one_failure_is_not_enough(self):
+        def attempts(*outcomes, failures=0):
+            scanner, left = Scanner("localhost", 443), list(outcomes)
+
+            def exchange(**_):
+                outcome = left.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            scanner._exchange = exchange
+            return scanner.verify_group(0x11EC, failures), len(left)
+        lost, refused = OSError("connection lost"), tls13.HandshakeError("server sent an alert", alert=40)
+        self.assertEqual(attempts(lost, lost, "done"), (("done", None), 0))
+        self.assertEqual(attempts(lost, lost, lost, "too late"), ((None, "connection lost"), 1))
+        self.assertEqual(attempts(refused, refused, "too late"), ((None, "server sent an alert"), 1))    # it answered, twice
+        self.assertEqual(attempts(lost, "too late", failures=2), ((None, "connection lost"), 1))
+
+    def test_certificate_is_judged_without_the_tls_library(self):
+        """A server the local OpenSSL cannot talk to must not skip the trust check."""
+        server = LoopbackServer(self.pem)
+        scanner = Scanner("localhost", server.port, timeout=3, allow_private=True)
+
+        def unable(*_):
+            raise ssl.SSLError("no common algorithms")
+        scanner._wrap = unable
+        try:
+            r = scanner.run()
+        finally:
+            server.close()
+        self.assertEqual((r["certificate"]["trusted"], r["certificate"]["trust_error"]), (False, "self-signed certificate"))
+        self.assertIn("Certificate not trusted by the scanner", self.titles(r))
+
+    def test_lost_web_request_is_repeated(self):
+        server = LoopbackServer(self.pem)
+        scanner = Scanner("localhost", server.port, timeout=3, allow_private=True)
+        scanner.address, wrap, lost = "127.0.0.1", scanner._wrap, [1]
+
+        def flaky(*args):
+            if lost[0]:
+                lost[0] -= 1
+                raise ConnectionResetError("lost")
+            return wrap(*args)
+        scanner._wrap = flaky
+        try:
+            self.assertEqual(scanner.http()["status"], 200)
+            lost[0] = 2
+            self.assertIsNone(scanner.http())
+        finally:
+            server.close()
+
+    @needs_mlkem
+    def test_other_faults(self):
+        r = self.faulty("bad-kem")
+        self.assertIs(r["tls13"]["pq_handshake"]["verified"], False)
+        self.assertIn("shared secrets differ", r["tls13"]["pq_handshake"]["error"])
+        self.assertEqual((r["modern_client"]["large_hello"], r["certificate"]["trust_error"]), ("ok", "self-signed certificate"))
+        r = self.faulty("no-marker")
+        self.assertIs(r["tls12"]["downgrade_marker"], False)
+        self.assertIn("Downgrade protection is missing", self.titles(r))
+        r = self.faulty("reuse")
+        self.assertIs(r["key_reuse"], True)
+        self.assertIn("Key exchange keys are reused", self.titles(r))
+
+    @needs_mlkem
+    def test_http3_and_other_addresses(self):
+        server = LoopbackServer(self.pem, alt_svc='h3=":%d"')
+        classical = LoopbackServer(self.pem, lambda ctx: ctx.set_ecdh_curve("prime256v1"))
+        quic = FakeQUIC(server.port, 0x001D)
+        real_resolve, real_probe = scan_module._resolve, scan_module.probe
+        try:
+            r = Scanner("localhost", server.port, timeout=3, allow_private=True).run()
+            self.assertEqual(r["http3"], {"port": server.port, "group": "x25519", "kind": "classical", "error": None})
+            self.assertIn("Post-quantum protection is lost over HTTP/3", self.titles(r))
+            self.assertIsNone(r["other_addresses"])
+            scanner = Scanner("localhost", server.port, allow_private=True)
+            for header in ('h3="other.example:443"', 'h3=":22"', None):                     # the header must not steer us
+                self.assertIsNone(scanner.http3({"alt_svc": header}))
+            scan_module._resolve = lambda host, port: ["127.0.0.1", "127.0.0.2"]
+            scan_module.probe = lambda address, port, *args, **kw: real_probe(
+                "127.0.0.1", classical.port if address == "127.0.0.2" else port, *args, **kw)
+            r = Scanner("localhost", server.port, timeout=3, allow_private=True).run()
+            self.assertEqual([(a["address"], a["answered"], a["group"]) for a in r["other_addresses"]],
+                             [("127.0.0.2", True, "secp256r1")])
+            self.assertIn("Server addresses are set up differently", self.titles(r))
+        finally:
+            scan_module._resolve, scan_module.probe = real_resolve, real_probe
+            for item in (server, classical, quic):
+                item.close()
 
     def test_classical_only_server(self):
         r = self.scan(lambda ctx: ctx.set_ecdh_curve("prime256v1"))
