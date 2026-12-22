@@ -1081,6 +1081,7 @@ class LoopbackTests(unittest.TestCase):
         classical = LoopbackServer(self.pem, lambda ctx: ctx.set_ecdh_curve("prime256v1"))
         quic = FakeQUIC(server.port, 0x001D)
         real_resolve, real_probe = scan_module._resolve, scan_module.probe
+        scan_module._resolve = lambda host, port: ["127.0.0.1"]            # on some machines localhost is ::1 too
         try:
             r = Scanner("localhost", server.port, timeout=3, allow_private=True).run()
             self.assertEqual(r["http3"], {"port": server.port, "group": "x25519", "kind": "classical", "error": None})

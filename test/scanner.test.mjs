@@ -648,7 +648,7 @@ describe('loopback tls', () => {
   const versions = (r) => r.protocols.filter((p) => p.supported).map((p) => p.id);
 
   it('scans a default server', async () => {
-    const r = await check();
+    const r = await check({}, false, { ...node, resolve: async () => ['127.0.0.1'] });   // on some machines localhost is ::1 too
     assert.equal(r.status, 'ok', r.error);
     assert.deepEqual(versions(r), ['TLS 1.2', 'TLS 1.3']);
     const groups = supported(r.tls13.groups);
