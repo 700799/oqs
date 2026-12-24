@@ -1,7 +1,7 @@
 """Code-point registries: TLS versions, named groups, cipher suites, OIDs.
 
 Sources: IANA "TLS Parameters" registry, RFC 8446, FIPS 203/204/205,
-draft-ietf-tls-ecdhe-mlkem, draft-ietf-tls-mlkem.
+RFC 10024 (ML-KEM hybrids), draft-ietf-tls-mlkem, OpenSSL's tlsgroups.h and tlssigalgs.h.
 """
 
 VERSIONS = {
@@ -23,6 +23,7 @@ GROUPS = {
     0x11EC: ("X25519MLKEM768", "pq-hybrid", "X25519 + ML-KEM-768; the hybrid browsers ship by default"),
     0x11EB: ("SecP256r1MLKEM768", "pq-hybrid", "P-256 + ML-KEM-768; FIPS-friendly hybrid"),
     0x11ED: ("SecP384r1MLKEM1024", "pq-hybrid", "P-384 + ML-KEM-1024; CNSA 2.0 strength hybrid"),
+    0x11EE: ("curveSM2MLKEM768", "pq-hybrid", "SM2 + ML-KEM-768; Chinese-standard hybrid, not offered by browsers"),
     0x0200: ("MLKEM512", "pq", "pure ML-KEM-512 (NIST level 1)"),
     0x0201: ("MLKEM768", "pq", "pure ML-KEM-768 (NIST level 3)"),
     0x0202: ("MLKEM1024", "pq", "pure ML-KEM-1024 (NIST level 5, CNSA 2.0)"),
@@ -49,8 +50,8 @@ GROUPS = {
     0x0104: ("ffdhe8192", "classical", ""),
 }
 
-# Curves that can appear in a TLS 1.2 ServerKeyExchange.
-TLS12_CURVES = [0x001D, 0x0017, 0x0018, 0x0019, 0x001E]
+# Curves that can appear in a TLS 1.2 ServerKeyExchange, common ones first.
+TLS12_CURVES = [0x001D, 0x0017, 0x0018, 0x0019, 0x001E, 0x001A, 0x001B, 0x001C, 0x0016, 0x0015, 0x0013]
 LEGACY_CURVES = {0x001A: "brainpoolP256r1", 0x001B: "brainpoolP384r1", 0x001C: "brainpoolP512r1",
                  0x0015: "secp224r1", 0x0013: "secp192r1", 0x0016: "secp256k1"}
 
@@ -145,6 +146,38 @@ LEGACY_CIPHERS = {
     0x0034: "TLS_DH_anon_WITH_AES_128_CBC_SHA",
     0x003A: "TLS_DH_anon_WITH_AES_256_CBC_SHA",
     0xC018: "TLS_ECDH_anon_WITH_AES_128_CBC_SHA",
+    0xC006: "TLS_ECDHE_ECDSA_WITH_NULL_SHA",
+    0xC010: "TLS_ECDHE_RSA_WITH_NULL_SHA",
+    0xC015: "TLS_ECDH_anon_WITH_NULL_SHA",
+    0xC016: "TLS_ECDH_anon_WITH_RC4_128_SHA",
+    0xC017: "TLS_ECDH_anon_WITH_3DES_EDE_CBC_SHA",
+    0xC019: "TLS_ECDH_anon_WITH_AES_256_CBC_SHA",
+    0x00A6: "TLS_DH_anon_WITH_AES_128_GCM_SHA256",
+    0x00A7: "TLS_DH_anon_WITH_AES_256_GCM_SHA384",
+    0x006C: "TLS_DH_anon_WITH_AES_128_CBC_SHA256",
+    0x006D: "TLS_DH_anon_WITH_AES_256_CBC_SHA256",
+    0x0046: "TLS_DH_anon_WITH_CAMELLIA_128_CBC_SHA",
+    0x0089: "TLS_DH_anon_WITH_CAMELLIA_256_CBC_SHA",
+    0x001B: "TLS_DH_anon_WITH_3DES_EDE_CBC_SHA",
+    0x001A: "TLS_DH_anon_WITH_DES_CBC_SHA",
+    0x0019: "TLS_DH_anon_EXPORT_WITH_DES40_CBC_SHA",
+    0x0017: "TLS_DH_anon_EXPORT_WITH_RC4_40_MD5",
+    0x0015: "TLS_DHE_RSA_WITH_DES_CBC_SHA",
+    0x0006: "TLS_RSA_EXPORT_WITH_RC2_CBC_40_MD5",
+    0xC02D: "TLS_ECDH_ECDSA_WITH_AES_128_GCM_SHA256",
+    0xC02E: "TLS_ECDH_ECDSA_WITH_AES_256_GCM_SHA384",
+    0xC031: "TLS_ECDH_RSA_WITH_AES_128_GCM_SHA256",
+    0xC032: "TLS_ECDH_RSA_WITH_AES_256_GCM_SHA384",
+    0xC025: "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA256",
+    0xC026: "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA384",
+    0xC029: "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA256",
+    0xC02A: "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA384",
+    0xC004: "TLS_ECDH_ECDSA_WITH_AES_128_CBC_SHA",
+    0xC005: "TLS_ECDH_ECDSA_WITH_AES_256_CBC_SHA",
+    0xC00E: "TLS_ECDH_RSA_WITH_AES_128_CBC_SHA",
+    0xC00F: "TLS_ECDH_RSA_WITH_AES_256_CBC_SHA",
+    0xC003: "TLS_ECDH_ECDSA_WITH_3DES_EDE_CBC_SHA",
+    0xC00D: "TLS_ECDH_RSA_WITH_3DES_EDE_CBC_SHA",
 }
 
 
@@ -165,6 +198,8 @@ def describe_cipher(code):
         kex, fs = "DHE", True
     elif "_anon_" in name:
         kex, fs = "anonymous DH", False
+    elif "_ECDH_" in name:
+        kex, fs = "static ECDH", False
     else:
         kex, fs = "RSA key transport", False
 
@@ -178,7 +213,7 @@ def describe_cipher(code):
         enc, bits = "3DES-CBC", 112
     elif "NULL" in name:
         enc, bits = "NULL", 0
-    elif "DES40" in name or "RC4_40" in name:
+    elif "DES40" in name or "_40_" in name:
         enc, bits = "export-grade", 40
     elif "DES" in name:
         enc, bits = "DES-CBC", 56
@@ -226,6 +261,13 @@ SIG_SCHEMES = {
     0x0401: "rsa_pkcs1_sha256", 0x0501: "rsa_pkcs1_sha384", 0x0601: "rsa_pkcs1_sha512",
     0x0303: "ecdsa_sha224", 0x0301: "rsa_pkcs1_sha224",
     0x0203: "ecdsa_sha1", 0x0201: "rsa_pkcs1_sha1", 0x0202: "dsa_sha1",
+    # Last because browsers do not offer SLH-DSA: a server with a second certificate should show us that one.
+    0x0911: "slhdsa_sha2_128s", 0x0912: "slhdsa_sha2_128f",
+    0x0913: "slhdsa_sha2_192s", 0x0914: "slhdsa_sha2_192f",
+    0x0915: "slhdsa_sha2_256s", 0x0916: "slhdsa_sha2_256f",
+    0x0917: "slhdsa_shake_128s", 0x0918: "slhdsa_shake_128f",
+    0x0919: "slhdsa_shake_192s", 0x091A: "slhdsa_shake_192f",
+    0x091B: "slhdsa_shake_256s", 0x091C: "slhdsa_shake_256f",
 }
 
 # Post-quantum signature / key OIDs that may show up in certificates.
@@ -240,6 +282,22 @@ PQ_OIDS = {
     _NIST_SIG + "26": "SLH-DSA-SHAKE-128s", _NIST_SIG + "27": "SLH-DSA-SHAKE-128f",
     _NIST_SIG + "28": "SLH-DSA-SHAKE-192s", _NIST_SIG + "29": "SLH-DSA-SHAKE-192f",
     _NIST_SIG + "30": "SLH-DSA-SHAKE-256s", _NIST_SIG + "31": "SLH-DSA-SHAKE-256f",
+    # Pre-hashed variants
+    _NIST_SIG + "32": "HashML-DSA-44",
+    _NIST_SIG + "33": "HashML-DSA-65",
+    _NIST_SIG + "34": "HashML-DSA-87",
+    _NIST_SIG + "35": "HashSLH-DSA-SHA2-128s",
+    _NIST_SIG + "36": "HashSLH-DSA-SHA2-128f",
+    _NIST_SIG + "37": "HashSLH-DSA-SHA2-192s",
+    _NIST_SIG + "38": "HashSLH-DSA-SHA2-192f",
+    _NIST_SIG + "39": "HashSLH-DSA-SHA2-256s",
+    _NIST_SIG + "40": "HashSLH-DSA-SHA2-256f",
+    _NIST_SIG + "41": "HashSLH-DSA-SHAKE-128s",
+    _NIST_SIG + "42": "HashSLH-DSA-SHAKE-128f",
+    _NIST_SIG + "43": "HashSLH-DSA-SHAKE-192s",
+    _NIST_SIG + "44": "HashSLH-DSA-SHAKE-192f",
+    _NIST_SIG + "45": "HashSLH-DSA-SHAKE-256s",
+    _NIST_SIG + "46": "HashSLH-DSA-SHAKE-256f",
     # Stateful hash-based signatures (RFC 8708 / RFC 9802)
     "1.2.840.113549.1.9.16.3.17": "HSS/LMS",
     "1.3.6.1.5.5.7.6.34": "XMSS",

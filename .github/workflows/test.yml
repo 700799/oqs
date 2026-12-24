@@ -35,5 +35,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install ./python nbclient ipykernel
+      - run: python tools/parity.py 20000 | node tools/parity.mjs   # both graders must agree
+        shell: bash
       - run: jupyter execute qguard_tour.ipynb --output /tmp/executed.ipynb
         working-directory: notebooks

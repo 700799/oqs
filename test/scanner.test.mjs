@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import dgram from 'node:dgram';
 import netmod from 'node:net';
+import tls from 'node:tls';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 
@@ -23,7 +24,9 @@ import * as sha3 from '../src/sha3.js';
 import { fetchCertificates } from '../src/tls13.js';
 import { fromHex } from '../src/bytes.js';
 import { denied, fingerprintStack, isPublicAddress, parseTarget, scan, targetKey } from '../src/scan.js';
-import { ikeServer, makeCert, sshServer, tlsServer } from './helpers.mjs';
+import * as chacha from '../src/chacha.js';
+import * as quicprobe from '../src/quicprobe.js';
+import { faultyProxy, ikeServer, makeCert, quicServer, sshServer, tlsServer } from './helpers.mjs';
 
 const run = promisify(execFile);
 const local = { allowPrivate: true, timeoutMs: 4000 };
@@ -89,6 +92,15 @@ describe('parsing', () => {
     assert.deepEqual(registry.describeCipher(0x000a).weak, ['DES/3DES']);
     assert.ok(registry.pqOidName('2.16.840.1.101.3.4.3.18'));
     assert.equal(registry.pqOidName('1.2.840.113549.1.1.11'), null);
+    assert.equal(registry.groupKind(0x11ee), 'pq-hybrid');                             // curveSM2MLKEM768
+    assert.equal(registry.pqOidName('2.16.840.1.101.3.4.3.46'), 'HashSLH-DSA-SHAKE-256f');
+    // A server with only an SLH-DSA certificate can answer us, but one with a second certificate shows that instead.
+    assert.equal([...registry.SIG_SCHEMES.values()].at(-1), 'slhdsa_shake_256f');
+    const ecdh = registry.describeCipher(0xc031);
+    assert.deepEqual([ecdh.kex, ecdh.forward_secrecy], ['static ECDH', false]);
+    assert.deepEqual(registry.describeCipher(0xc010).weak, ['no encryption']);
+    assert.deepEqual(registry.describeCipher(0x00a7).weak, ['unauthenticated']);
+    assert.equal(registry.describeCipher(0x0006).encryption, 'export-grade');
   });
 
   it('fingerprints the serving stack', () => {
@@ -167,6 +179,40 @@ describe('ml-kem (FIPS 203)', () => {
   });
 });
 
+describe('chacha20-poly1305 and quic packets', () => {
+  it('decrypts what the platform encrypts, and nothing else', () => {
+    for (const length of [0, 1, 16, 63, 64, 65, 1000]) {
+      const [key, nonce, aad, text] = [32, 12, length % 21, length].map((n) => new Uint8Array(nodeCrypto.randomBytes(n)));
+      const c = nodeCrypto.createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 });
+      c.setAAD(aad, { plaintextLength: length });
+      const sealed = new Uint8Array(Buffer.concat([c.update(text), c.final(), c.getAuthTag()]));
+      assert.equal(hex(chacha.open(key, nonce, sealed, aad)), hex(text), `${length} bytes`);
+      sealed[sealed.length - 1] ^= 1;
+      assert.throws(() => chacha.open(key, nonce, sealed, aad), /authentication failed/);
+    }
+  });
+
+  it("decodes the server packet of RFC 9001 appendix A.3", async () => {
+    const packet = fromHex('cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee');
+    const chunks = [];
+    await quicprobe.readDatagram(packet, fromHex('8394c8f03e515708'), chunks);
+    const res = newResult();
+    parseServerHello(chunks[0][1].subarray(4), res);
+    assert.deepEqual([chunks[0][0], res.version, res.cipher, res.group], [0, 0x0304, 0x1301, 0x001d]);
+  });
+
+  it('asks a QUIC server for its group', async () => {
+    const ask = async (group, mode) => {
+      const server = await quicServer(0, group, mode);
+      try { return await quicprobe.probe(node, '127.0.0.1', server.port, 'localhost', [0x11ec, 0x1d], 300); } finally { await server.close(); }
+    };
+    assert.deepEqual(await ask(0x11ec), { group: 0x11ec, error: null });
+    assert.deepEqual(await ask(0x1d, 'retry'), { group: 0x1d, error: null });          // address validation first
+    assert.deepEqual(await ask(0x1d, 'refuse'), { group: null, error: 'alert: handshake_failure' });
+    assert.deepEqual(await ask(0x1d, 'silent'), { group: null, error: 'no answer' });
+  });
+});
+
 describe('abuse guards', () => {
   it('accepts only public addresses', () => {
     for (const addr of ['8.8.8.8', '1.1.1.1', '2606:4700:4700::1111', '::ffff:8.8.8.8']) assert.ok(isPublicAddress(addr), addr);
@@ -220,6 +266,39 @@ describe('ssh', () => {
     assert.deepEqual([r.assessment.grade, r.assessment.verdict], ['D', 'Not quantum-safe']);
     assert.deepEqual(r.ssh.ciphers.map((c) => c.weak), ['CBC mode', '3DES']);
   });
+  it('completes a real ML-KEM key exchange and checks the signature', async () => {
+    const kex = ['mlkem768x25519-sha256', 'curve25519-sha256'];
+    for (const [algorithm, type, bits] of [['ssh-ed25519', 'ssh-ed25519', 256], ['ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp256', 256], ['rsa-sha2-512', 'ssh-rsa', 2048]]) {
+      const r = await check('SSH-2.0-OpenSSH_10.0', { kex, hostKeys: [algorithm] });
+      assert.deepEqual(r.ssh.pq_handshake, { method: kex[0], verified: true, host_key: type, host_key_bits: bits, error: null });
+      assert.equal(r.assessment.grade, 'A');
+      assert.match(r.assessment.features[0].detail, /Verified by a completed handshake with mlkem768x25519-sha256\.$/);
+    }
+    let r = await check('SSH-2.0-odd  ', { kex, fault: 'secret' });                    // trailing blanks are part of the signed banner
+    assert.deepEqual([r.ssh.pq_handshake.verified, r.assessment.grade, r.assessment.features[0].status], [false, 'B', 'partial']);
+    assert.equal(r.assessment.verdict, 'Partly quantum-safe');
+    assert.match(r.ssh.pq_handshake.error, /shared secrets differ/);
+    assert.equal((await check('SSH-2.0-odd  ', { kex })).ssh.pq_handshake.verified, true);
+    r = await check('SSH-2.0-x', { kex, fault: 'close' });
+    assert.deepEqual([r.ssh.pq_handshake.verified, r.assessment.grade], [false, 'B']);
+    r = await check('SSH-2.0-x', { kex, hostKeys: ['ssh-mldsa44-ed25519'] });          // cannot be checked: no penalty
+    assert.deepEqual([r.ssh.pq_handshake.verified, r.assessment.grade], [null, 'A+']);
+    r = await check('SSH-2.0-x', { kex, hostKeys: ['rsa-sha2-512'], rsaBits: 1024 });
+    assert.equal(r.assessment.grade, 'B');
+    assert.ok(r.assessment.findings.some((f) => f.severity === 'bad' && f.title === 'RSA host key below 2048 bits (1024)'));
+  });
+
+  it('puts a broken cipher above a post-quantum key exchange', async () => {
+    const r = await check('SSH-2.0-x', { kex: ['sntrup761x25519-sha512'], ciphers: ['arcfour', 'aes256-ctr'] });
+    assert.deepEqual([r.assessment.grade, r.assessment.verdict], ['F', 'Insecure today']);
+  });
+
+  it('looks at both directions', async () => {
+    const r = await check('SSH-2.0-x', { kex: ['curve25519-sha256'], clientCiphers: ['aes256-gcm@openssh.com', 'arcfour'], clientMacs: ['hmac-md5'] });
+    assert.deepEqual(r.ssh.ciphers.map((c) => c.name), ['aes256-gcm@openssh.com', 'arcfour']);
+    assert.deepEqual(r.ssh.macs.map((m) => m.weak), ['', 'MD5']);
+    assert.equal(r.assessment.grade, 'F');
+  });
   it('handles SSH-1 and non-SSH services', async () => {
     assert.equal((await check('SSH-1.5-old')).assessment.grade, 'F');
     const r = await check('HTTP/1.1 400 Bad Request');
@@ -254,6 +333,11 @@ describe('ikev2', () => {
     assert.deepEqual(supported(r.ike.groups), ['modp1024']);
     assert.ok(r.ike.accepts_3des);
     assert.equal(r.assessment.grade, 'D');
+    for (const [group, name] of [[1, 'modp768'], [22, 'modp1024s160']]) {
+      r = await check({ groups: [31, group] });
+      assert.deepEqual(supported(r.ike.groups), ['curve25519', name]);
+      assert.equal(r.assessment.grade, 'D');
+    }
   });
   it('handles IKEv1, silence and platforms without UDP', async () => {
     const r = await check({ version: 0x10 });
@@ -403,7 +487,7 @@ describe('grading', () => {
     assert.equal(a.grade, 'A');
     assert.ok(a.findings.some((x) => x.severity === 'info' && x.title === 'Key exchange strength: ML-KEM-768 (NIST category 3)'));
     assert.deepEqual([f.mlkem_level.status, f.cnsa2.status], ['yes', 'no']);
-    assert.match(f.mlkem_level.detail, /Strongest offered: ML-KEM-768 \(NIST category 3\)\. Modern clients get X25519MLKEM768 \(category 3\)\./);
+    assert.match(f.mlkem_level.detail, /Strongest offered: ML-KEM-768 \(NIST category 3\)\. Chosen for modern clients: X25519MLKEM768 \(category 3\)\./);
     ({ a, f } = check({ groups: ['SecP384r1MLKEM1024', 'X25519MLKEM768', 'x25519'], chosen: 'X25519MLKEM768' }));
     assert.deepEqual([a.grade, f.mlkem_level.status, f.cnsa2.status], ['A', 'yes', 'partial']);
     ({ a, f } = check({ groups: ['SecP384r1MLKEM1024', 'x25519'], chosen: 'SecP384r1MLKEM1024' }));
@@ -445,6 +529,112 @@ describe('grading', () => {
   });
 });
 
+describe('grading of what browsers really get', () => {
+  const chain = (over = {}) => [{ subject_cn: 'x', key_type: 'RSA', key_bits: 2048, key_post_quantum: false, signature_algorithm: 'sha256WithRSAEncryption',
+    signature_post_quantum: false, not_after: new Date(Date.now() + 90 * 86400e3).toISOString(), self_signed: false, is_ca: false, ...over }];
+  /** A scan result with nothing wrong, plus the given changes. */
+  function healthy({ tls12 = {}, tls13 = {}, certs = chain(), ...rest } = {}) {
+    const groups = [['X25519MLKEM768', 'pq-hybrid'], ['SecP384r1MLKEM1024', 'pq-hybrid'], ['x25519', 'classical']];
+    return {
+      address: '192.0.2.1', protocols: ['TLS 1.2', 'TLS 1.3'].map((id) => ({ id, supported: true })), http: { http3: true, status: 200, hsts: 'x' },
+      tls13: { groups: groups.map(([name, kind]) => ({ name, kind, supported: true, verified: kind === 'classical' ? null : true })), selected_pq_first: 'X25519MLKEM768',
+        selected_pq_first_kind: 'pq-hybrid', pq_enforced: true, ciphers: [registry.describeCipher(0x1302)], pq_handshake: { group: 'X25519MLKEM768', verified: true, error: null }, ...tls13 },
+      tls12: { ciphers: [registry.describeCipher(0xc030)], curves: ['x25519'], dh_bits: null, kex_signature: 'rsa_pss_rsae_sha256', downgrade_marker: true, ...tls12 },
+      certificate: { trusted: true, trust_error: null, chain: certs }, key_reuse: false, other_addresses: null,
+      http3: { port: 443, group: 'X25519MLKEM768', kind: 'pq-hybrid', error: null },
+      modern_client: { version: 'TLS 1.3', group: 'X25519MLKEM768', kind: 'pq-hybrid', large_hello: 'ok', error: null }, ...rest,
+    };
+  }
+  const look = (over) => { const a = assess(healthy(over)); return { grade: a.grade, titles: a.findings.filter((f) => ['warn', 'bad'].includes(f.severity)).map((f) => f.title),
+    status: Object.fromEntries(a.features.map((f) => [f.id, f.status])), a }; };
+
+  it('has nothing to say against a healthy server', () => {
+    const { grade, titles, status } = look();
+    assert.deepEqual([grade, titles], ['A', []]);
+    assert.deepEqual([status.pq_kex, status.pq_default, status.large_hello, status.http3_pq, status.forward_secrecy], ['yes', 'yes', 'yes', 'yes', 'yes']);
+  });
+
+  it('holds back a server that browsers do not reach with ML-KEM', () => {
+    const classical = { version: 'TLS 1.3', group: 'x25519', kind: 'classical', large_hello: 'ok', error: null };
+    let r = look({ modern_client: classical });
+    assert.deepEqual([r.grade, r.titles, r.a.default_group], ['B', ['Server prefers a classical group'], 'x25519']);
+    const only1024 = healthy().tls13.groups.slice(1);
+    r = look({ modern_client: classical, tls13: { groups: only1024, selected_pq_first: 'SecP384r1MLKEM1024' } });
+    assert.deepEqual([r.grade, r.titles, r.status.cnsa2, r.status.pq_default], ['B', ['Current browsers get a classical key exchange'], 'yes', 'no']);
+    r = look({ modern_client: { version: null, group: null, kind: null, large_hello: 'ok', error: 'alert: handshake_failure' } });
+    assert.deepEqual([r.grade, r.titles], ['B', ['Current browsers cannot connect']]);
+    r = look({ modern_client: { version: null, group: null, kind: null, large_hello: null, error: 'timeout' } });      // not measured: no penalty
+    assert.deepEqual([r.grade, r.titles, r.status.large_hello], ['A', [], 'unknown']);
+  });
+
+  it('reports requests that break in transit', () => {
+    const client = healthy().modern_client;
+    for (const [large_hello, title, status] of [['split', 'Breaks when the ClientHello arrives in pieces', 'partial'], ['size', 'Rejects a ClientHello with an ML-KEM key share', 'no']]) {
+      const r = look({ modern_client: { ...client, large_hello } });
+      assert.deepEqual([r.grade, r.titles, r.status.large_hello], ['B', [title], status]);
+    }
+  });
+
+  it('does not call a server quantum-safe when its visitors are not', () => {
+    const { modern_client: client, tls13: { pq_handshake } } = healthy(), classical = { ...client, group: 'x25519', kind: 'classical' };
+    for (const [over, summary] of [
+      [{ modern_client: { ...client, large_hello: 'size' } }, /offered but does not complete/],
+      [{ tls13: { pq_handshake: { ...pq_handshake, verified: false, error: 'x' } } }, /offered but does not complete/],
+      [{ modern_client: classical }, /browsers get a classical one/],
+      [{ modern_client: { ...classical, version: null, group: null, kind: null, error: 'alert: handshake_failure' } }, /browsers cannot connect/],
+      [{ http3: { port: 443, group: 'x25519', kind: 'classical', error: null } }, /some browser connections stay classical/]]) {
+      const { a, status } = look(over);
+      assert.deepEqual([a.grade, a.verdict], ['B', 'Partly quantum-safe']);
+      assert.match(a.summary, summary);
+      const works = /stay classical/.test(a.summary);
+      assert.equal(a.findings.some((f) => f.title.startsWith('Modern clients get')), works);
+      assert.equal(status.pq_default === 'yes', works);
+    }
+    assert.equal(look({ modern_client: { ...client, large_hello: 'split' } }).a.verdict, 'Quantum-safe key exchange');   // whoever connects is protected
+  });
+
+  it('compares HTTP/3 and other addresses with the main answer', () => {
+    let r = look({ http3: { port: 443, group: 'x25519', kind: 'classical', error: null } });
+    assert.deepEqual([r.grade, r.titles, r.status.http3_pq], ['B', ['Post-quantum protection is lost over HTTP/3'], 'no']);
+    r = look({ http3: { port: 443, group: null, kind: null, error: 'no answer' } });
+    assert.deepEqual([r.grade, r.titles, r.status.http3_pq], ['A', [], 'unknown']);
+    assert.equal(look({ http: null, http3: null }).status.http3_pq, undefined);
+    const other = (over) => [{ address: '192.0.2.2', answered: true, group: 'x25519', kind: 'classical', error: null, ...over }];
+    r = look({ other_addresses: other() });
+    assert.deepEqual([r.grade, r.titles, r.status.pq_default], ['B', ['Server addresses are set up differently'], 'partial']);
+    assert.match(r.a.findings[0].detail, /192\.0\.2\.1 gives current browsers X25519MLKEM768, but 192\.0\.2\.2 gives x25519/);
+    assert.equal(look({ other_addresses: other({ group: 'X25519MLKEM768', kind: 'pq-hybrid' }) }).grade, 'A');
+    assert.equal(look({ other_addresses: other({ answered: false, group: null, kind: null }) }).grade, 'A');            // unreachable says nothing
+  });
+
+  it('notes a broken extra group, reused keys and a missing downgrade marker', () => {
+    const groups = healthy().tls13.groups.map((g) => (g.name === 'SecP384r1MLKEM1024' ? { ...g, verified: false } : g));
+    let r = look({ tls13: { groups } });
+    assert.deepEqual([r.titles, r.status.pq_kex], [['Advertised but not working: SecP384r1MLKEM1024'], 'partial']);
+    r = look({ key_reuse: true });
+    assert.deepEqual([r.titles, r.status.forward_secrecy], [['Key exchange keys are reused'], 'partial']);
+    r = look({ tls12: { downgrade_marker: false } });
+    assert.deepEqual(r.titles, ['Downgrade protection is missing']);
+    assert.ok(!r.a.findings.some((f) => /stops an attacker forcing/.test(f.detail)));
+  });
+
+  it('does not give an A to keys that are breakable without a quantum computer', () => {
+    const suite = (code) => [registry.describeCipher(code)];
+    assert.equal(look({ tls12: { dh_bits: 2048 } }).grade, 'A');
+    assert.equal(look({ tls12: { dh_bits: 1024 } }).grade, 'B');
+    assert.equal(look({ tls12: { dh_bits: 512 } }).grade, 'F');
+    assert.equal(look({ certs: chain({ key_bits: 1024 }) }).grade, 'B');
+    assert.equal(look({ certs: chain({ key_bits: 512 }) }).grade, 'F');
+    assert.equal(look({ certs: chain({ signature_algorithm: 'sha1WithRSAEncryption' }) }).grade, 'B');
+    const ca = (over) => [...chain(), ...chain({ subject_cn: 'CA', is_ca: true, ...over })];
+    assert.equal(look({ certs: ca({ key_bits: 1024 }) }).grade, 'B');                  // an intermediate is as good a target
+    assert.equal(look({ certs: ca({ signature_algorithm: 'sha1WithRSAEncryption', self_signed: true }) }).grade, 'A');   // a root's own signature is not used
+    assert.equal(look({ tls12: { ciphers: suite(0x009d) } }).grade, 'B');              // no forward secrecy at all
+    assert.equal(look({ tls12: { ciphers: [...suite(0xc030), ...suite(0x009d)] } }).grade, 'A');
+    assert.ok(look({ tls12: { kex_signature: 'ecdsa_sha1' } }).titles.some((t) => /signed with SHA-1/.test(t)));
+  });
+});
+
 describe('loopback tls', () => {
   let pem;
   const open = [];
@@ -458,7 +648,7 @@ describe('loopback tls', () => {
   const versions = (r) => r.protocols.filter((p) => p.supported).map((p) => p.id);
 
   it('scans a default server', async () => {
-    const r = await check();
+    const r = await check({}, false, { ...node, resolve: async () => ['127.0.0.1'] });   // on some machines localhost is ::1 too
     assert.equal(r.status, 'ok', r.error);
     assert.deepEqual(versions(r), ['TLS 1.2', 'TLS 1.3']);
     const groups = supported(r.tls13.groups);
@@ -474,6 +664,9 @@ describe('loopback tls', () => {
     assert.ok(r.http.http3 && r.http.status === 200);
     if (groups.includes('X25519MLKEM768')) {                 // OpenSSL 3.5+
       assert.deepEqual(r.tls13.pq_handshake, { group: 'X25519MLKEM768', verified: true, error: null });
+      assert.deepEqual(r.modern_client, { version: 'TLS 1.3', group: 'X25519MLKEM768', kind: 'pq-hybrid', large_hello: 'ok', error: null });
+      assert.ok(r.tls13.groups.filter((g) => g.supported && g.kind !== 'classical').every((g) => g.verified === true));
+      assert.deepEqual([r.tls12.downgrade_marker, r.key_reuse, r.other_addresses], [true, false, null]);
       assert.equal(r.connection.group, 'X25519MLKEM768');
       assert.ok(r.assessment.findings.some((f) => f.title === 'Post-quantum handshake verified with X25519MLKEM768'));
       assert.equal(r.tls13.selected_pq_first, 'X25519MLKEM768');
@@ -500,6 +693,114 @@ describe('loopback tls', () => {
     await assert.rejects(fetchCertificates(node, '127.0.0.1', classical.port, 'localhost', { groups: [0x11ec], timeoutMs: 4000 }), /alert|closed/);
     const r = await scan(node, `localhost:${classical.port}`, local);
     assert.equal(r.tls13.pq_handshake, null);
+  });
+
+  const PQ = { ecdhCurve: 'X25519MLKEM768:X25519' };
+  /** Scan a healthy post-quantum server through a proxy with one fault. */
+  const faulty = async (fault, options = {}, net = node) => {
+    const server = await tlsServer(pem, { ...PQ, ...options }), proxy = await faultyProxy(server.port, fault);
+    open.push(server, proxy);
+    return scan(net, `localhost:${proxy.port}`, local);
+  };
+  const titles = (r) => r.assessment.findings.map((f) => f.title);
+  const hasMlkem = (() => { try { tls.createSecureContext(PQ); return true; } catch { return false; } })();
+  const pqOnly = { skip: hasMlkem ? false : 'this Node build has no ML-KEM TLS groups' };
+
+  it('finds servers that break on a browser-sized ClientHello', pqOnly, async () => {
+    let r = await faulty('reads-once');
+    assert.deepEqual([r.modern_client.large_hello, r.tls13.pq_handshake.verified], ['split', true]);
+    assert.ok(titles(r).includes('Breaks when the ClientHello arrives in pieces'));
+    r = await faulty('drops-large');
+    assert.deepEqual([r.modern_client.large_hello, r.tls13.pq_handshake.verified], ['size', false]);
+    assert.ok(titles(r).includes('Rejects a ClientHello with an ML-KEM key share'));
+    r = await faulty('reads-once', { maxVersion: 'TLSv1.2' });                         // also matters without ML-KEM
+    assert.deepEqual([r.modern_client.large_hello, r.modern_client.version, r.modern_client.group], ['split', 'TLS 1.2', null]);
+    let connections = 0;
+    const capped = { ...node, maxConnections: 40, connect: (...args) => { connections++; return node.connect(...args); } };
+    // With few connections the old cipher suites must not use up the ones that prove the key exchange is broken.
+    // Localhost answers too fast to show that, so every connection takes as long as it would on the internet.
+    const far = { ...capped, maxParallel: 6, connect: async (...args) => { await new Promise((done) => setTimeout(done, 40)); return capped.connect(...args); } };
+    const many = { ecdhCurve: 'X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:X25519:P-256:P-384:P-521:X448' };
+    for (const [fault, hello] of [['drops-large', 'size'], ['bad-kem', 'ok']]) {
+      connections = 0;
+      r = await faulty(fault, many, far);
+      assert.deepEqual([r.modern_client.large_hello, r.tls13.pq_handshake.verified], [hello, false], fault);
+      assert.deepEqual([r.tls13.ciphers.length, r.truncated], [3, undefined], 'nothing on the TLS 1.3 side is cut short');
+      assert.ok(r.tls12.curves.includes(r.tls12.default_curve), 'the default curve is known without asking again');
+      assert.ok(connections <= 40, `${connections} connections`);
+    }
+  });
+
+  it('does not blame the server for a lossy connection', pqOnly, async () => {
+    const [lossy, clean] = [await faulty('lossy'), await check(PQ)];
+    const facts = (r) => [versions(r), supported(r.tls13.groups), r.tls13.ciphers.length, r.tls12.ciphers.length, r.tls12.curves, r.tls13.pq_handshake, r.modern_client];
+    assert.deepEqual(facts(lossy), facts(clean));
+    const noWeb = { ...node, httpHead: undefined };                                    // Node's own hello is large too and would be counted
+    assert.equal((await faulty('late', {}, noWeb)).modern_client.large_hello, 'ok');   // two failures, then it works
+    const late = await faulty('late-1024', { ecdhCurve: 'X25519MLKEM768:SecP384r1MLKEM1024:X25519' });
+    assert.deepEqual(late.tls13.groups.filter((g) => g.verified != null).map((g) => [g.name, g.verified]),
+      [['X25519MLKEM768', true], ['SecP384r1MLKEM1024', true]]);
+  });
+
+  it('finds a broken ML-KEM exchange, a missing downgrade marker and reused keys', pqOnly, async () => {
+    let r = await faulty('bad-kem');
+    assert.deepEqual([r.tls13.pq_handshake.verified, r.modern_client.large_hello, r.modern_client.group], [false, 'ok', 'X25519MLKEM768']);
+    assert.match(r.tls13.pq_handshake.error, /shared secrets differ/);
+    assert.equal(r.certificate.source, 'handshake');                                  // read over a classical handshake instead
+    r = await faulty('no-marker');
+    assert.equal(r.tls12.downgrade_marker, false);
+    assert.ok(titles(r).includes('Downgrade protection is missing'));
+    r = await faulty('reuse');
+    assert.equal(r.key_reuse, true);
+    assert.ok(titles(r).includes('Key exchange keys are reused'));
+  });
+
+  it('separates what browsers get from what the server supports', pqOnly, async () => {
+    let r = await check({ ecdhCurve: 'SecP384r1MLKEM1024:X25519' });
+    assert.deepEqual([r.tls13.selected_pq_first, r.modern_client.group, r.assessment.default_group], ['SecP384r1MLKEM1024', 'x25519', 'x25519']);
+    assert.equal(r.tls13.pq_handshake.verified, true);
+    assert.ok(titles(r).includes('Current browsers get a classical key exchange'));
+    r = await check({ ecdhCurve: 'MLKEM1024', minVersion: 'TLSv1.3' });
+    assert.equal(r.modern_client.error, 'alert: handshake_failure');
+    assert.ok(titles(r).includes('Current browsers cannot connect'));
+  });
+
+  it('verifies a server that only speaks ChaCha20-Poly1305', pqOnly, async () => {
+    const r = await check({ ...PQ, minVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' });
+    assert.deepEqual([r.tls13.pq_handshake.verified, r.connection.cipher, r.certificate.source], [true, 'TLS_CHACHA20_POLY1305_SHA256', 'handshake']);
+  });
+
+  it('repeats a lost web request, which also decides on trust', async () => {
+    let lost = 0, asked = 0;
+    const net = { ...node, httpHead: (...args) => (asked++ < lost ? null : node.httpHead(...args)) };
+    const server = await tlsServer(makeCert('localhost', { issuer: 'Unknown CA' }));             // only the platform can tell
+    open.push(server);
+    for (const [losses, requests, status, trusted] of [[0, 1, 200, false], [1, 2, 200, false], [2, 2, undefined, null]]) {
+      [lost, asked] = [losses, 0];
+      const r = await scan(net, `localhost:${server.port}`, local);
+      assert.deepEqual([asked, r.http?.status, r.certificate.trusted], [requests, status, trusted], `${losses} lost`);
+    }
+  });
+
+  it('checks HTTP/3 and every other address', pqOnly, async () => {
+    const server = await tlsServer(pem, { ...PQ, altSvc: 'self' }), classical = await tlsServer(pem, { ecdhCurve: 'X25519' });
+    const quic = await quicServer(server.port, 0x1d);
+    open.push(server, classical, quic);
+    let r = await scan(node, `localhost:${server.port}`, local);
+    assert.deepEqual(r.http3, { port: server.port, group: 'x25519', kind: 'classical', error: null });
+    assert.ok(titles(r).includes('Post-quantum protection is lost over HTTP/3'));
+    const elsewhere = { ...node, udpExchange: () => { throw new Error('must not be sent'); } };
+    for (const altSvc of ['h3="other.example:443"', 'h3=":22"']) {                    // the header must not steer us
+      const odd = await tlsServer(pem, { ...PQ, altSvc });
+      open.push(odd);
+      r = await scan(elsewhere, `localhost:${odd.port}`, local);
+      assert.deepEqual([r.status, r.http3], ['ok', null], altSvc);
+    }
+    const two = { ...node, resolve: async () => ['127.0.0.1', '127.0.0.2', '127.0.0.3'],
+      connect: (address, port, ms) => (address === '127.0.0.3' ? Promise.reject(new Error('unreachable')) : node.connect('127.0.0.1', address === '127.0.0.2' ? classical.port : port, ms)) };
+    r = await scan(two, `localhost:${server.port}`, local);
+    assert.deepEqual(r.other_addresses.map((a) => [a.address, a.answered, a.group]), [['127.0.0.2', true, 'x25519'], ['127.0.0.3', false, null]]);
+    assert.ok(titles(r).includes('Server addresses are set up differently'));
   });
 
   it('scans a classical-only server', async () => {

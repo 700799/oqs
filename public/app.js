@@ -68,6 +68,20 @@
     return "Could not be tested (" + (p.error || "no handshake completed") + ")";
   }
 
+  function browserRows(r) {
+    var m = r.modern_client, h3 = r.http3, others = r.other_addresses || [];
+    if (!m) return [];
+    var hello = { ok: "Accepted, also when it arrives in two pieces", split: "Only when it arrives in one piece", size: "Dropped; a smaller request works" };
+    var got = function (x) { return x.group || (x.error ? "No answer (" + x.error + ")" : "no TLS 1.3 group"); };
+    return [
+      ["Key exchange a current browser gets", m.error ? "None: " + m.error : m.large_hello === "size" ? "None: the request is dropped (a smaller one gets " + m.group + ")" : m.group || (m.version + ", classical")],
+      ["Browser-sized request with an ML-KEM key", hello[m.large_hello] || "Could not be tested"],
+      ["Over HTTP/3 (QUIC)", h3 ? got(h3) : null],
+      ["At the other addresses", others.map(function (a) { return a.address + ": " + got(a); }).join("; ") || null],
+      ["Key exchange keys", r.key_reuse == null ? null : (r.key_reuse ? "Reused between connections" : "New for every connection seen")]
+    ];
+  }
+
   function cipherRows(list) {
     return list.map(function (c) {
       var notes = c.weak.length ? tag(c.weak.join(", "), "bad") : (c.forward_secrecy ? "" : tag("no forward secrecy", "warn"));
@@ -113,18 +127,23 @@
       return [p.id, h("span", { class: p.supported ? "yes" : "no", text: p.supported ? "Yes" : "No" }), p.detail || ""];
     })));
 
+    if (r.modern_client) {
+      body.appendChild(h("h3", { text: "What current browsers get" }));
+      body.appendChild(kv(browserRows(r)));
+    }
     body.appendChild(h("h3", { text: "TLS 1.3 key exchange groups" }));
     if (r.tls13) {
       var sup = r.tls13.groups.filter(function (g) { return g.supported; });
       var unsup = r.tls13.groups.filter(function (g) { return !g.supported; });
       body.appendChild(kv([
-        ["Chosen when PQ is listed first", r.tls13.selected_pq_first],
+        ["Chosen when every group is offered", r.tls13.selected_pq_first],
         ["Chosen when classical is listed first", r.tls13.selected_classical_first],
         ["Server enforces PQ preference", r.tls13.selected_classical_first ? (r.tls13.pq_enforced ? "Yes" : "No") : null],
         ["Post-quantum handshake", pqHandshakeText(r.tls13.pq_handshake)]
       ]));
-      body.appendChild(table(["Group", "Code point", "Type", "Notes"], sup.map(function (g) {
-        return [{ mono: g.name }, { mono: g.id }, tag(KIND_LABEL[g.kind], KIND_CLASS[g.kind]), g.note];
+      body.appendChild(table(["Group", "Code point", "Type", "Notes", "Handshake"], sup.map(function (g) {
+        return [{ mono: g.name }, { mono: g.id }, tag(KIND_LABEL[g.kind], KIND_CLASS[g.kind]), g.note,
+          g.verified === true ? tag("verified", "good") : g.verified === false ? tag("failed", "bad") : ""];
       })));
       if (unsup.length) {
         var det = h("details", null, h("summary", { class: "muted", text: "Probed but not accepted (" + unsup.length + ")" }));
@@ -146,7 +165,8 @@
         ["ECDHE curves", r.tls12.curves.join(", ")],
         ["Default curve", r.tls12.default_curve],
         ["DHE prime size", r.tls12.dh_bits ? r.tls12.dh_bits + " bits" : null],
-        ["Key exchange signature", r.tls12.kex_signature]
+        ["Key exchange signature", r.tls12.kex_signature],
+        ["TLS 1.3 downgrade marker", !r.tls13 || r.tls12.downgrade_marker == null ? null : (r.tls12.downgrade_marker ? "Present" : "Missing")]
       ]));
     }
 
@@ -194,11 +214,18 @@
   }
   function weakTag(text) { return text ? tag(text, "warn") : ""; }
 
+  function sshHandshakeText(p) {
+    if (!p) return null;
+    if (p.verified === true) return "Verified: completed " + p.method + ", signed by the " + p.host_key + " host key (" + p.host_key_bits + " bits)";
+    return (p.verified === false ? "Failed with " + p.method + ": " : "Could not be tested: ") + (p.error || "no handshake completed");
+  }
+
   function sshDetails(r, body) {
     var s = r.ssh;
     body.appendChild(h("h3", { text: "Server" }));
     body.appendChild(kv([["Software", s.software], ["Banner", s.banner], ["Protocol", "SSH " + s.protocol_version],
       ["Chosen by a current OpenSSH client", s.modern_client_kex],
+      ["Post-quantum handshake", sshHandshakeText(s.pq_handshake)],
       ["Strict key exchange (Terrapin fix)", s.kex ? (s.strict_kex ? "Yes" : "No") : null]]));
     if (!s.kex) return body;
     body.appendChild(h("h3", { text: "Key exchange methods (server order)" }));

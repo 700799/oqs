@@ -9,18 +9,21 @@ import * as ikeprobe from './ikeprobe.js';
 import * as x509 from './x509.js';
 import { assess, assessIke, assessSsh } from './assess.js';
 import { buildClientHello, probe } from './tlsprobe.js';
-import { fetchCertificates, isPostQuantumHandshake } from './tls13.js';
+import * as quicprobe from './quicprobe.js';
+import { MODERN_GROUPS, canHandshake, fetchCertificates, isPostQuantumHandshake } from './tls13.js';
+import { hex } from './bytes.js';
 
-export const VERSION = '2.1.0';
+export const VERSION = '2.2.0';
 const ALL_GROUPS = [...registry.GROUPS.keys()];
 const isPq = (g) => registry.PQ_KINDS.includes(registry.groupKind(g));
 const PQ_GROUPS = ALL_GROUPS.filter(isPq);
 const OTHER_GROUPS = ALL_GROUPS.filter((g) => !isPq(g));          // classical and obsolete draft groups
-const CLASSICAL_GROUPS = ALL_GROUPS.filter((g) => registry.groupKind(g) === 'classical');
 const TLS13_SUITES = [...registry.TLS13_CIPHERS.keys()];
 const LEGACY_SUITES = [...registry.LEGACY_CIPHERS.keys()];
 const TLS12_CURVES = [...registry.TLS12_CURVES];
 const LEGACY_VERSIONS = [0x0300, 0x0301, 0x0302, 0x0303];
+// Alerts that mean "understood, and no": repeating the hello cannot change them.
+const REFUSALS = ['handshake_failure', 'protocol_version', 'insufficient_security', 'missing_extension', 'unrecognized_name', 'no_application_protocol'];
 
 const TARGET_RE = /^(?:([a-z][a-z0-9+.-]*):\/\/)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$/i;
 const HOST_RE = /^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/i;
@@ -169,9 +172,11 @@ export class Scanner {
     this.banner = null;
     // Hosting platforms cap outbound connections per request; stay under the cap.
     this.budget = Math.min(net.maxConnections ?? Infinity, 400);
+    this.reserve = 9;        // of these, kept for the TLS 1.3 side, which decides more than the old suites
     // Mail servers throttle bursts of connections; go easier on them.
     this.slots = proto in starttls.PROTOCOLS ? 2 : Math.min(net.maxParallel ?? 4, 4);
     this.waiting = [];
+    this.publicKeys = [];    // every ephemeral Diffie-Hellman value the server sent, to spot reuse
     this.prelude = proto in starttls.PROTOCOLS
       ? async (stream) => { this.banner = (await starttls.upgrade(stream, proto)) || this.banner; } : null;
   }
@@ -187,13 +192,25 @@ export class Scanner {
       if (next) next(); else this.slots++;
     }
   }
-  send(hello, fullFlight = false) {
-    return this.limited(() => probe(this.net, this.address, this.port, hello, { timeoutMs: this.timeoutMs, fullFlight, prelude: this.prelude }));
+  /**
+   * Send one hello. A lost connection is tried once more: some servers say "no"
+   * that way, but one dropped packet must not hide a feature that is there.
+   */
+  async send(hello, fullFlight = false) {
+    let res = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const next = await this.limited(() => probe(this.net, this.address, this.port, hello, { timeoutMs: this.timeoutMs, fullFlight, prelude: this.prelude, retries: 0 }));
+      if (!next) break;
+      res = next;
+      if (res.kexPublic) this.publicKeys.push(hex(res.kexPublic));
+      if (res.status !== 'error' || this.budget <= 12) break;
+    }
+    return res;
   }
   probe13(groups, suites = TLS13_SUITES) {
     return this.send(buildClientHello(this.host, 0x0303, suites, { groups, tls13: true }));
   }
-  probeLegacy(version, suites, groups = CLASSICAL_GROUPS.slice(0, 5), full = false) {
+  probeLegacy(version, suites, groups = TLS12_CURVES, full = false) {
     return this.send(buildClientHello(this.host, version, suites, { groups, extensions: version !== 0x0300 }), full);
   }
 
@@ -214,9 +231,11 @@ export class Scanner {
    * Which key exchange groups does the server accept? Offer every group with
    * post-quantum ones first, note the group the server names in its
    * HelloRetryRequest, strike it, and repeat until the server declines.
-   * The first answer is also what a current browser would get.
+   * The first answer is what a client that offers everything gets; browsers
+   * offer less, see modernClient(). `known` is a group that client got: it
+   * counts even if a lost connection cuts the enumeration short.
    */
-  async tls13() {
+  async tls13(known = null) {
     const supported = [];
     let remaining = [...PQ_GROUPS, ...OTHER_GROUPS];
     while (remaining.length) {
@@ -225,10 +244,11 @@ export class Scanner {
       supported.push(res.group);
       remaining = remaining.filter((g) => g !== res.group);
     }
+    if (known !== null && !supported.includes(known)) supported.push(known);
     const info = {
       groups: ALL_GROUPS.map((code) => {
         const [name, kind, note] = registry.GROUPS.get(code);
-        return { id: '0x' + code.toString(16).toUpperCase().padStart(4, '0'), name, kind, note, supported: supported.includes(code) };
+        return { id: '0x' + code.toString(16).toUpperCase().padStart(4, '0'), name, kind, note, supported: supported.includes(code), verified: null };
       }),
       selected_pq_first: null, selected_pq_first_kind: null, selected_classical_first: null, pq_enforced: false,
     };
@@ -248,22 +268,26 @@ export class Scanner {
         info.pq_enforced = supPq.length > 0;
       }
     }
-    // Cipher suites: offer everything, strike the winner, repeat.
-    info.ciphers = [];
+    return info;
+  }
+
+  /** TLS 1.3 cipher suites: offer everything, strike the winner, repeat. */
+  async suites13(tls13) {
+    const groups = tls13.groups.filter((g) => g.supported).map((g) => parseInt(g.id, 16)), found = [];
     let suites = [...TLS13_SUITES];
-    while (suites.length && supported.length) {
-      const res = await this.probe13(supported, suites);
+    while (suites.length && groups.length) {
+      const res = await this.probe13(groups, suites);
       if (!(res?.ok && suites.includes(res.cipher))) break;
-      info.ciphers.push(registry.describeCipher(res.cipher));
+      found.push(registry.describeCipher(res.cipher));
       suites = suites.filter((c) => c !== res.cipher);
     }
-    return info;
+    return found;
   }
 
   /** Enumerate cipher suites and curves at the highest pre-1.3 version. */
   async legacy(version) {
     const info = { version: registry.VERSIONS.get(version), ciphers: [], curves: [], default_curve: null, dh_bits: null,
-      kex_signature: null, ciphers_complete: true };
+      kex_signature: null, downgrade_marker: null, ciphers_complete: true };
     let certs = [], remaining = [...LEGACY_SUITES];
     // Platforms with a connection cap get the server's ten favourites, then
     // two short passes over only the broken and the weak suites: one hit in
@@ -278,7 +302,7 @@ export class Scanner {
         if (++stage >= stages.length) break;
         left = stages[stage][0];
       }
-      if (this.budget <= 6) { info.ciphers_complete = false; break; }
+      if (this.budget <= this.reserve) { info.ciphers_complete = false; break; }
       const offer = capped ? remaining.filter(stages[stage][1]) : remaining;
       if (!offer.length) { left = 0; if (stage + 1 >= stages.length) break; continue; }
       const res = await this.probeLegacy(version, offer, undefined, true);
@@ -289,14 +313,15 @@ export class Scanner {
       info.ciphers.push(registry.describeCipher(res.cipher));
       remaining = remaining.filter((c) => c !== res.cipher);
       if (!certs.length) certs = res.certs;
+      if (version === 0x0303) info.downgrade_marker = Boolean(info.downgrade_marker || res.marker);
       if (res.kexCurve != null && info.default_curve === null) info.default_curve = registry.groupName(res.kexCurve);
       if (res.dhBits && (info.dh_bits === null || res.dhBits < info.dh_bits)) info.dh_bits = res.dhBits;
       if (res.kexSig != null && info.kex_signature === null) info.kex_signature = registry.SIG_SCHEMES.get(res.kexSig) ?? '0x' + res.kexSig.toString(16).toUpperCase().padStart(4, '0');
     }
     const ecdhe = info.ciphers.filter((c) => c.kex === 'ECDHE').map((c) => parseInt(c.id, 16));
-    let curves = [...TLS12_CURVES];
-    const found = [];
-    while (ecdhe.length && curves.length && this.budget > 4) {
+    const found = ecdhe.length ? TLS12_CURVES.filter((g) => registry.groupName(g) === info.default_curve) : [];
+    let curves = TLS12_CURVES.filter((g) => !found.includes(g));
+    while (ecdhe.length && curves.length && this.budget > this.reserve) {
       const res = await this.probeLegacy(version, ecdhe, curves, true);
       if (!(res?.ok && curves.includes(res.kexCurve))) break;
       found.push(res.kexCurve);
@@ -307,51 +332,145 @@ export class Scanner {
   }
 
   /** One real TLS 1.3 key exchange, far enough to decrypt the server's flight. */
-  async exchange(groups) {
-    const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs: this.timeoutMs, prelude: this.prelude, groups }));
-    if (!got) throw new Error('connection budget spent');
+  async exchange(options) {
+    // A silent server is tried several times, so do not wait the full time on each.
+    const timeoutMs = Math.min(this.timeoutMs, 5000);
+    const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs, prelude: this.prelude, ...options }));
+    if (!got) throw Object.assign(new Error('connection budget spent'), { unknown: true });
+    if (got.serverPublic) this.publicKeys.push(hex(got.serverPublic));
     return got;
   }
 
   /**
-   * Complete real handshakes: first with the server's post-quantum group
-   * (ML-KEM done here, in mlkem.js), which proves the lattice key exchange
-   * works and is not merely advertised, then, if that was not possible, with
-   * a classical group. Either one decrypts the certificate chain, which
+   * What does a current browser get? Send the ClientHello a browser sends, with
+   * real ML-KEM and X25519 key shares. It is larger than one packet, so it goes
+   * out in two pieces; servers that read only once, or drop large hellos, fail
+   * on that with every current browser. A fault is reported only after four
+   * failures and a success of the easier variant, so that a lossy connection is
+   * not mistaken for a broken server. Returns [facts, completed exchange or null].
+   */
+  async modernClient() {
+    let last = null;
+    const attempt = async (options) => {
+      try { return { got: await this.exchange({ modern: true, ...options }) }; } catch (err) {
+        last = err;
+        const answered = err.groupCode != null || REFUSALS.includes(err.alert);
+        return err.unknown || answered ? { err } : null;
+      }
+    };
+    const facts = (outcome, largeHello) => {
+      const { got, err } = outcome ?? { err: last };
+      const code = got?.groupCode ?? err?.groupCode ?? null;
+      return [{ version: got ? got.version.replace('TLSv', 'TLS ') : code === null ? null : 'TLS 1.3',
+        group: code === null ? null : registry.groupName(code), kind: code === null ? null : registry.groupKind(code),
+        large_hello: err?.unknown ? null : largeHello, error: got ? null : err.message || err.name }, got ?? null];
+    };
+    const split = { split: true };
+    const whole = await attempt(split) ?? await attempt(split);
+    if (whole) return facts(whole, 'ok');
+    const joined = await attempt({}) ?? await attempt({});
+    if (joined) {
+      const again = await attempt(split) ?? await attempt(split);
+      return again && !again.err?.unknown ? facts(again, 'ok') : facts(joined, again || joined.err?.unknown ? null : 'split');
+    }
+    const small = await attempt({ small: true }) ?? await attempt({ small: true });
+    return facts(small, small ? 'size' : null);
+  }
+
+  /**
+   * Complete an ML-KEM key exchange with one group. Only a repeated failure
+   * counts; `failures` is how many the modern client already had with it.
+   */
+  async verifyGroup(code, failures = 0) {
+    let error = null;
+    for (let attempt = failures; attempt < 3; attempt++) {
+      try { return { got: await this.exchange({ groups: [code] }), verified: true, error: null }; } catch (err) {
+        if (err.unknown) return { got: null, verified: null, error: null };
+        error = err;
+        if (attempt > 0 && (err.alert || err.groupCode != null)) break;      // the server answered, twice: that is final
+      }
+    }
+    return { got: null, verified: false, error: error.message || error.name };
+  }
+
+  /**
+   * Complete real handshakes with every post-quantum group the server accepts
+   * (ML-KEM done here, in mlkem.js), which proves the lattice key exchange works
+   * and is not merely advertised. If none succeeds, a classical handshake shows
+   * whether ML-KEM is to blame. Any of them decrypts the certificate chain, which
    * TLS 1.3 sends encrypted. Returns [connection, certificates, pq_handshake].
    */
-  async handshake(tls13) {
+  async handshake(tls13, modern, completed) {
     const conn = { library: 'qguard (WebCrypto, own ML-KEM)' };
-    const describe = (got) => Object.assign(conn, { version: got.version, cipher: got.cipher, alpn: got.alpn, group: got.group, signature: got.signatureScheme });
-    const able = (tls13?.groups ?? []).filter((g) => g.supported && isPostQuantumHandshake(parseInt(g.id, 16)));
-    const target = able.find((g) => g.name === tls13.selected_pq_first) ?? able[0];
-    let pq = null;
-    if (target) {
-      try {
-        const got = await this.exchange([parseInt(target.id, 16)]);
-        describe(got);
-        return [conn, got.certs, { group: target.name, verified: true, error: null }];
-      } catch (err) { pq = { group: target.name, verified: false, error: err.message || err.name }; }
+    let certs = [];
+    const use = (got) => {
+      if (certs.length || !got.certs.length) return;
+      certs = got.certs;
+      Object.assign(conn, { version: got.version, cipher: got.cipher, alpn: got.alpn, group: got.group, signature: got.signatureScheme });
+    };
+    if (completed) use(completed);
+    const codeOf = (g) => parseInt(g.id, 16), supported = tls13.groups.filter((g) => g.supported);
+    const able = supported.filter((g) => isPostQuantumHandshake(codeOf(g)));
+    const main = able.find((g) => g.name === modern.group) ?? able.find((g) => g.name === tls13.selected_pq_first) ?? able[0];
+    const errors = {};
+    const verify = async (g) => {
+      if (completed?.certs.length && completed.group === g.name) { g.verified = true; return; }
+      const out = await this.verifyGroup(codeOf(g), modern.large_hello === 'size' ? 2 : modern.error && modern.group === g.name ? 1 : 0);
+      g.verified = out.verified;
+      errors[g.name] = out.error;
+      if (out.got) use(out.got);
+    };
+    if (main) await verify(main);
+    if (!certs.length) {
+      const classical = supported.filter((g) => g.kind === 'classical' && canHandshake(codeOf(g))).map(codeOf);
+      try { use(await this.exchange(classical.length ? { groups: classical } : {})); } catch (err) {
+        conn.error = err.message || err.name;
+        // No handshake worked at all, so the failure says nothing about ML-KEM in particular.
+        for (const g of able) g.verified = null;
+      }
     }
-    try {
-      const got = await this.exchange(undefined);
-      describe(got);
-      return [conn, got.certs, pq];
-    } catch (err) {
-      conn.error = err.message || err.name;
-      // Neither handshake worked, so the failure says nothing about ML-KEM in particular.
-      if (pq) pq = { group: pq.group, verified: null, error: pq.error };
-      return [conn, [], pq];
-    }
+    if (certs.length) await Promise.all(able.filter((g) => g !== main && this.budget > 14).map(verify));
+    return [conn, certs, main ? { group: main.name, verified: main.verified, error: errors[main.name] ?? null } : null];
+  }
+
+  /**
+   * A name can resolve to several machines, set up differently (IPv4 and IPv6
+   * are often served by different software). Ask each of the others which group
+   * it gives a current browser. Null when there is only one address.
+   */
+  async otherAddresses(addrs) {
+    const others = addrs.filter((a) => a !== this.address).slice(0, 3);
+    if (!others.length || this.budget <= 10) return null;
+    const hello = buildClientHello(this.host, 0x0303, TLS13_SUITES, { groups: MODERN_GROUPS, tls13: true });
+    return Promise.all(others.map(async (address) => {
+      const res = await this.limited(() => probe(this.net, address, this.port, hello, { timeoutMs: Math.min(this.timeoutMs, 5000), prelude: this.prelude }));
+      const answered = Boolean(res && (res.ok || res.status === 'alert')), group = res?.ok && res.version === 0x0304 ? res.group : null;
+      return { address, answered, group: group === null ? null : registry.groupName(group), kind: group === null ? null : registry.groupKind(group),
+        error: group === null ? (res ? why(res) : 'not probed') : null };
+    }));
+  }
+
+  /** The same question over QUIC, when the site sends browsers there. */
+  async http3(http) {
+    const offer = /(?:^|[\s,])h3="([^":]*):(\d+)"/.exec(http?.alt_svc ?? '');
+    if (!offer || !this.net.supportsUdp) return null;
+    const port = Number(offer[2]);
+    // Only this host, and only ports a TLS scan may use: the header is the server's to choose.
+    if ((offer[1] && offer[1].toLowerCase() !== this.host) || !(port === this.port || portAllowed('tls', port))) return null;
+    const { group, error } = await quicprobe.probe(this.net, this.address, port, this.host, MODERN_GROUPS, Math.min(this.timeoutMs, 2000));
+    return { port, group: group === null ? null : registry.groupName(group), kind: group === null ? null : registry.groupKind(group), error };
   }
 
   /** One HEAD request to fingerprint the serving stack. */
   async http() {
     if (!this.net.httpHead) return [null, null];
-    let reply;
-    try {
-      reply = await this.limited(() => this.net.httpHead(this.address, this.port, this.host, this.userAgent, this.timeoutMs));
-    } catch { return [null, null]; }
+    let reply = null;
+    // The trust check and the HTTP/3 comparison hang on this one request, so a lost connection gets a second try.
+    for (let attempt = 0; attempt < 2 && !reply && (!attempt || this.budget > this.reserve); attempt++) {
+      try {
+        reply = await this.limited(() => this.net.httpHead(this.address, this.port, this.host, this.userAgent, this.timeoutMs));
+      } catch { /* try again */ }
+    }
     if (!reply) return [null, null];
     const headers = {};
     for (const [key, value] of Object.entries(reply.headers ?? {})) headers[key.toLowerCase()] ??= String(value).trim().slice(0, 300);
@@ -455,16 +574,29 @@ export class Scanner {
 
     const top = [...LEGACY_VERSIONS].reverse().find((v) => raw[v]);
     const modern = async () => {
-      if (!raw[0x0304]) return [null, { library: 'qguard (WebCrypto, own ML-KEM)' }, [], null];
-      const info = await this.tls13();
-      return [info, ...await this.handshake(info)];
+      const [client, completed] = await this.modernClient();
+      if (client.version === 'TLS 1.3' && !raw[0x0304]) Object.assign(protocols.at(-1), { supported: raw[0x0304] = true, detail: '' });
+      if (!raw[0x0304]) return [client, null, { library: 'qguard (WebCrypto, own ML-KEM)' }, [], null];
+      if (client.large_hello !== 'ok') this.reserve += 6;      // the faulty key exchange still has to be confirmed
+      const info = await this.tls13(ALL_GROUPS.find((g) => registry.groupName(g) === client.group) ?? null);
+      // The handshake comes before the cipher suites: with a connection cap it matters more.
+      const shaken = await this.handshake(info, client, completed);
+      info.ciphers = await this.suites13(info);
+      return [client, info, ...shaken];
     };
-    const [[tls13, conn, ders, pqHandshake], legacy, [http, platform]] = await Promise.all([
+    const web = async () => {
+      if (this.proto !== 'tls') return [null, null, null];
+      const [info, trust] = await this.http();
+      return [info, trust, await this.http3(info)];
+    };
+    const [[client, tls13, conn, ders, pqHandshake], legacy, [http, platform, http3], others] = await Promise.all([
       modern(),
       top ? this.legacy(top) : [null, []],
-      this.proto === 'tls' ? this.http() : [null, null],
+      web(),
+      this.otherAddresses(addrs),
     ]);
     if (tls13) tls13.pq_handshake = pqHandshake;
+    result.modern_client = client;
     result.tls13 = tls13;
     result.tls12 = legacy[0];
     const certs = ders.length ? ders : legacy[1];
@@ -474,6 +606,10 @@ export class Scanner {
     result.connection = conn;
     result.certificate = { chain, ...this.trust(chain, platform), source: ders.length ? 'handshake' : certs.length ? 'TLS 1.2 flight' : null };
     result.http = http;
+    result.http3 = http3;
+    result.other_addresses = others;
+    // Two connections with the same "ephemeral" key: it was not thrown away after the first.
+    result.key_reuse = this.publicKeys.length < 2 ? null : new Set(this.publicKeys).size < this.publicKeys.length;
     result.banner = this.banner;
     if (this.truncated) result.truncated = true;
     result.assessment = assess(result);

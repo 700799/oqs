@@ -22,6 +22,7 @@ from . import registry
 from .starttls import StartTLSError
 
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+DOWNGRADE_MARKER = b"DOWNGRD\x01"
 
 REC_ALERT, REC_HANDSHAKE = 0x15, 0x16
 HS_SERVER_HELLO, HS_CERTIFICATE, HS_SERVER_KEY_EXCHANGE, HS_SERVER_HELLO_DONE = 2, 11, 12, 14
@@ -38,8 +39,11 @@ class ProbeResult:
         self.cipher = None         # selected cipher code
         self.hrr = False           # True if the reply was a HelloRetryRequest
         self.group = None          # TLS 1.3 selected group (HRR or key_share)
+        self.key_share = None      # TLS 1.3 server key share bytes
+        self.marker = False        # True if the random carries the TLS 1.3 downgrade marker
         self.certs = []            # DER certs (TLS <= 1.2 only)
         self.kex_curve = None      # TLS 1.2 ECDHE named curve
+        self.kex_public = None     # TLS 1.2 server (EC)DHE public value
         self.dh_bits = None        # TLS 1.2 DHE prime size
         self.kex_sig = None        # TLS 1.2 ServerKeyExchange signature scheme
         self.extensions = []       # extension ids echoed by server
@@ -123,6 +127,8 @@ def _parse_server_hello(body, res):
         raise ValueError("short ServerHello")
     res.version = struct.unpack("!H", body[:2])[0]
     res.hrr = body[2:34] == HRR_RANDOM
+    # A TLS 1.3 server that ends up in TLS 1.2 must say so here (RFC 8446 section 4.1.3).
+    res.marker = body[26:34] == DOWNGRADE_MARKER
     pos = 34
     sid_len = body[pos]
     pos += 1 + sid_len
@@ -142,6 +148,8 @@ def _parse_server_hello(body, res):
             res.version = struct.unpack("!H", data[:2])[0]
         elif etype == 51 and len(data) >= 2:
             res.group = struct.unpack("!H", data[:2])[0]
+            if len(data) > 4:
+                res.key_share = data[4:4 + struct.unpack("!H", data[2:4])[0]]
 
 
 def _parse_certificate(body, res):
@@ -159,13 +167,16 @@ def _parse_server_key_exchange(body, res):
         if kex == "ECDHE" and body[0] == 3:  # named_curve
             res.kex_curve = struct.unpack("!H", body[1:3])[0]
             pos = 4 + body[3]
+            res.kex_public = body[4:pos]
         elif kex == "DHE":
             plen = struct.unpack("!H", body[:2])[0]
             prime = body[2:2 + plen].lstrip(b"\x00")
             res.dh_bits = len(prime) * 8 - (8 - prime[0].bit_length()) if prime else 0
             pos = 2 + plen
             for _ in range(2):  # g, Ys
-                pos += 2 + struct.unpack("!H", body[pos:pos + 2])[0]
+                start = pos + 2
+                pos = start + struct.unpack("!H", body[pos:start])[0]
+            res.kex_public = body[start:pos]
         else:
             return
         if res.version == 0x0303 and pos + 2 <= len(body):

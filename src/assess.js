@@ -4,19 +4,20 @@
 //
 //   A+  Post-quantum key exchange negotiated by default AND a post-quantum
 //       (or composite) certificate chain, with no legacy protocol baggage.
-//   A   Post-quantum key exchange negotiated by default with modern clients;
-//       only TLS 1.2+ and no broken ciphers.
+//   A   Post-quantum key exchange negotiated by default with modern clients,
+//       over TCP and HTTP/3; only TLS 1.2+ and no weak ciphers or keys.
 //   B   Post-quantum key exchange is available, but something undermines it:
-//       legacy protocols/ciphers still enabled, an untrusted certificate, or
-//       the server only picks the PQ group when the client insists.
+//       legacy protocols/ciphers still enabled, an untrusted certificate, keys
+//       that are breakable classically, or current browsers do not get it
+//       (on every address, over HTTP/3, or when their request is split).
 //   C   No post-quantum key exchange (or only obsolete draft Kyber), but an
 //       otherwise modern TLS 1.3 configuration.
 //   D   No post-quantum key exchange and a dated configuration (no TLS 1.3,
 //       TLS 1.0/1.1 enabled, weak ciphers, or no forward secrecy).
 //   F   Broken today, quantum computer or not: SSL 3.0, no TLS 1.2+, or
-//       NULL/export/anonymous cipher suites.
+//       NULL/export/anonymous cipher suites, or RSA/DH keys under 1024 bits.
 //
-// Output is kept identical (keys, key order, strings) to scanner/assess.py.
+// Output is kept identical (keys, key order, strings) to python/qguard/assess.py.
 
 const GOOD = 'good', INFO = 'info', WARN = 'warn', BAD = 'bad';
 const YES = 'yes', NO = 'no', PARTIAL = 'partial', UNKNOWN = 'unknown';
@@ -49,12 +50,13 @@ export function assess(result) {
   const groups = (tls13.groups ?? []).filter((g) => g.supported);
   const pqGroups = groups.filter(isPq);
   const draftGroups = groups.filter((g) => g.kind === 'pq-draft');
-  const defaultGroup = tls13.selected_pq_first ?? null;
-  const defaultPq = PQ_KINDS.includes(tls13.selected_pq_first_kind);
+  const { group: defaultGroup, isPq: defaultPq, client } = browserView(result);
   const pqHandshake = tls13.pq_handshake || {};
   const best = Math.max(0, ...pqGroups.map((g) => mlkemLevel(g.name)));
   // ML-KEM-512 as the only or the preferred parameter set holds the grade back.
   const lowLevel = best === 512 || (defaultPq && mlkemLevel(defaultGroup) === 512);
+
+  const pqBroken = isPqBroken(client, pqHandshake);
 
   // ---------------- key exchange ----------------
   let kex;
@@ -62,12 +64,19 @@ export function assess(result) {
     kex = 'pq';
     add(GOOD, 'Key exchange', 'Post-quantum key exchange supported',
       `TLS 1.3 groups offering ML-KEM (FIPS 203): ${names(pqGroups)}.`);
-    if (defaultPq) {
+    if (defaultPq && pqBroken) {
+      add(INFO, 'Key exchange', `Server chooses ${str(defaultGroup)} for modern clients`,
+        'That protects no one until the key exchange completes; see the warnings.');
+    } else if (defaultPq) {
       add(GOOD, 'Key exchange', `Modern clients get ${str(defaultGroup)}`,
         'When a client lists post-quantum groups first (as current Chrome, Firefox, ' +
         `Edge and Safari do), the server selects ${str(defaultGroup)}. Traffic recorded today cannot be ` +
         'decrypted later by a quantum computer.');
-    } else {
+    } else if (client && !client.error && !pqGroups.some((g) => g.name === 'X25519MLKEM768')) {
+      add(WARN, 'Key exchange', 'Current browsers get a classical key exchange',
+        `The server supports ML-KEM only through ${names(pqGroups)}, which browsers do not offer. They offer ` +
+        `X25519MLKEM768 and end up with ${str(defaultGroup || client.version)}.`);
+    } else if (!client?.error) {
       add(WARN, 'Key exchange', 'Server prefers a classical group',
         `ML-KEM is supported, but the server chose ${str(defaultGroup || 'a classical group')} even when post-quantum groups ` +
         'were listed first.');
@@ -96,16 +105,23 @@ export function assess(result) {
     } else {
       add(INFO, 'Key exchange', `Key exchange strength: ML-KEM-${best} (NIST category ${CATEGORY[best]})`,
         `Strongest group offered: ${names(pqGroups.filter((g) => mlkemLevel(g.name) === best))}.` +
-        (defaultPq ? ` Modern clients get ${str(defaultGroup)}.` : ''));
+        (defaultPq ? ` Chosen for modern clients: ${str(defaultGroup)}.` : ''));
     }
     if (pqHandshake.verified === true) {
+      const also = pqGroups.filter((g) => g.verified === true && g.name !== pqHandshake.group);
       add(GOOD, 'Key exchange', `Post-quantum handshake verified with ${str(pqHandshake.group)}`,
         'The scanner completed a real ML-KEM key exchange with the server and decrypted its reply, ' +
-        'so the support is working and not merely advertised.');
+        'so the support is working and not merely advertised.' + (also.length ? ` Also verified: ${names(also)}.` : ''));
     } else if (pqHandshake.verified === false) {
       add(WARN, 'Key exchange', `Post-quantum handshake with ${str(pqHandshake.group)} failed`,
         `The server names this group, but the key exchange could not be completed (${str(pqHandshake.error)}) ` +
         'while a classical handshake worked. Clients offering ML-KEM may fail to connect or fall back.');
+    }
+    const failing = pqGroups.filter((g) => g.verified === false && g.name !== pqHandshake.group);
+    if (failing.length) {
+      add(WARN, 'Key exchange', `Advertised but not working: ${names(failing)}`,
+        'The server names these groups, but the key exchange with them could not be completed. Clients that ' +
+        'choose one fail to connect.');
     }
   } else if (draftGroups.length) {
     kex = 'pq-draft';
@@ -129,6 +145,33 @@ export function assess(result) {
       `${names(draftGroups)} can be retired; clients use the final ML-KEM code points.`);
   }
 
+  if (client?.error && !client.group) {
+    add(WARN, 'Key exchange', 'Current browsers cannot connect',
+      `The server refused a ClientHello like the one browsers send (${str(client.error)}). It needs a key exchange ` +
+      'group, cipher suite or certificate type that they do not offer.');
+  }
+  if (client?.large_hello === 'split') {
+    add(WARN, 'Key exchange', 'Breaks when the ClientHello arrives in pieces',
+      'A post-quantum key share makes the first message larger than one network packet. This server, or a ' +
+      'device in front of it, reads only the first piece, so current browsers can fail to connect (tldr.fail).');
+  } else if (client?.large_hello === 'size') {
+    add(WARN, 'Key exchange', 'Rejects a ClientHello with an ML-KEM key share',
+      'The same request works without the key share. The server, or a device in front of it, drops large ' +
+      'messages. Current browsers send this key share to every site and can fail to connect.');
+  }
+  const uneven = unevenAddresses(result);
+  if (uneven.length) {
+    add(WARN, 'Key exchange', 'Server addresses are set up differently',
+      `${str(result.address)} gives current browsers ${str(defaultGroup || 'no TLS 1.3 group')}, but ` +
+      `${uneven.map((a) => `${a.address} gives ${str(a.group || 'no TLS 1.3 group')}`).join(', ')}. ` +
+      'Which one a visitor reaches depends on their network.');
+  }
+  if (result.key_reuse) {
+    add(WARN, 'Key exchange', 'Key exchange keys are reused',
+      'The server sent the same Diffie-Hellman public key on more than one connection. It should be thrown ' +
+      'away after each: whoever breaks a reused key can read every session that used it.');
+  }
+
   // ---------------- legacy protocols ----------------
   const legacy = ['SSL 3.0', 'TLS 1.0', 'TLS 1.1'].filter((v) => protocols[v]);
   const ssl3 = legacy.includes('SSL 3.0');
@@ -139,8 +182,13 @@ export function assess(result) {
   }
   if (protocols['TLS 1.2'] && pqGroups.length) {
     add(INFO, 'Protocols', 'TLS 1.2 fallback is classical-only',
-      'Clients that cannot speak TLS 1.3 still connect with classical ECDHE/RSA. ' +
-      "TLS 1.3's downgrade protection stops an attacker forcing this on modern clients.");
+      'Clients that cannot speak TLS 1.3 still connect with classical ECDHE/RSA.' + (tls12.downgrade_marker === false ? ''
+        : " TLS 1.3's downgrade protection stops an attacker forcing this on modern clients."));
+  }
+  if (protocols['TLS 1.3'] && tls12.downgrade_marker === false) {
+    add(WARN, 'Protocols', 'Downgrade protection is missing',
+      'When a TLS 1.3 server answers with TLS 1.2 it must mark the reply (RFC 8446 section 4.1.3), so that a ' +
+      'client can tell when an attacker removed TLS 1.3 from the negotiation. This server does not.');
   }
   if (!protocols['TLS 1.3'] && !protocols['TLS 1.2']) {
     add(BAD, 'Protocols', 'No TLS 1.2 or 1.3', 'Only obsolete protocol versions are accepted.');
@@ -156,13 +204,21 @@ export function assess(result) {
   if (weak.length) add(WARN, 'Ciphers', 'Weak cipher suites accepted', weak.join(', '));
   if (noFs.length) {
     add(WARN, 'Ciphers', `Cipher suites without forward secrecy (${noFs.length})`,
-      "Static RSA key transport: anyone who later factors the certificate key (Shor's " +
+      "The certificate key itself protects the session key: anyone who later breaks it (Shor's " +
       'algorithm) can decrypt every recorded session. ' + noFs.slice(0, 6).join(', ') +
       (noFs.length > 6 ? ' ...' : ''));
   }
-  if (tls12.dh_bits && tls12.dh_bits < 2048) {
-    add(WARN, 'Ciphers', `Small Diffie-Hellman group (${Math.trunc(tls12.dh_bits)} bits)`,
+  const dhBits = tls12.dh_bits || 0, smallDh = dhBits > 0 && dhBits < 2048;
+  if (smallDh) {
+    add(dhBits < 1024 ? BAD : WARN, 'Ciphers', `Small Diffie-Hellman group (${Math.trunc(dhBits)} bits)`,
       'Finite-field DH below 2048 bits is weak even against classical attackers.');
+  }
+  if ((tls12.curves ?? []).includes('secp192r1')) {
+    add(WARN, 'Ciphers', 'Small elliptic curve accepted (secp192r1)', 'About 96 bits of security against classical attackers.');
+  }
+  if (/sha1$/.test(tls12.kex_signature ?? '')) {
+    add(WARN, 'Ciphers', `TLS 1.2 key exchange signed with SHA-1 (${tls12.kex_signature})`,
+      'SHA-1 collisions are practical. The server chose it although stronger hashes were offered first.');
   }
 
   const allSuites = [...(tls13.ciphers ?? []), ...suites12];
@@ -209,14 +265,16 @@ export function assess(result) {
       add(INFO, 'Authentication', `Classical certificate (${str(leaf.key_type)}${bits})`,
         `Signed with ${signedWith}. A future quantum computer could forge this identity, but ` +
         'that needs a live attack at that time and cannot be applied retroactively ' +
-        "to today's traffic. Publicly trusted CAs do not issue ML-DSA certificates " +
-        'yet, so this is expected for now.');
+        "to today's traffic. Post-quantum certificates are still at the trial stage in the " +
+        'public Web PKI, so this is expected for now.');
     }
-    if (leaf.key_type === 'RSA' && (leaf.key_bits || 0) < 2048) {
-      add(BAD, 'Authentication', 'RSA key below 2048 bits', 'Breakable classically.');
+    const { short, brokenHash } = weakLinks(chain);
+    if (short.length) {
+      add(BAD, 'Authentication', short.includes(leaf) && leaf.key_type === 'RSA' ? 'RSA key below 2048 bits' : 'Certificate key too short',
+        `Breakable classically: ${short.map((c) => `${describeLink(c, chain)}, ${Math.trunc(c.key_bits || 0)} bits`).join('; ')}.`);
     }
-    if (/sha1|md5/i.test(leaf.signature_algorithm)) {
-      add(BAD, 'Authentication', 'Certificate signed with a broken hash', leaf.signature_algorithm);
+    if (brokenHash.length) {
+      add(BAD, 'Authentication', 'Certificate signed with a broken hash', `${brokenHash.map((c) => describeLink(c, chain)).join('; ')}.`);
     }
     const days = daysUntil(leaf.not_after);
     if (days !== null && days < 0) {
@@ -233,10 +291,18 @@ export function assess(result) {
 
   // ---------------- transport extras ----------------
   const http = result.http || {};
-  if (http.http3) {
-    add(INFO, 'Transport', 'HTTP/3 (QUIC) advertised',
-      'This scan covers TLS over TCP. QUIC uses the same TLS 1.3 library on most ' +
-      'stacks, so its group support is normally identical, but it was not probed.');
+  const h3 = result.http3 || {};
+  const h3Classical = Boolean(h3.group) && !PQ_KINDS.includes(h3.kind);
+  if (h3Classical && defaultPq) {
+    add(WARN, 'Transport', 'Post-quantum protection is lost over HTTP/3',
+      `Browsers get ${str(defaultGroup)} over TCP, but the HTTP/3 (QUIC) endpoint the site sends them to picks ` +
+      `${str(h3.group)}. Once a browser switches to HTTP/3, its traffic can be recorded and decrypted later.`);
+  } else if (h3.group) {
+    add(h3Classical ? INFO : GOOD, 'Transport', `HTTP/3 (QUIC) uses ${str(h3.group)}`, 'Asked over UDP with the groups current browsers offer.');
+  } else if (http.http3) {
+    add(INFO, 'Transport', 'HTTP/3 (QUIC) advertised but not checked',
+      (h3.error ? `The QUIC endpoint gave no usable answer (${str(h3.error)}). ` : 'It was not probed. ') +
+      'Its key exchange can differ from the one over TCP.');
   }
   if (http.status && !http.hsts) {
     add(INFO, 'Transport', 'No HSTS header',
@@ -245,18 +311,32 @@ export function assess(result) {
   }
 
   // ---------------- grade ----------------
-  const modernFloor = !legacy.length && !weak.length && !broken.length;
-  const fatal = broken.length > 0 || ssl3 || !(protocols['TLS 1.2'] || protocols['TLS 1.3']);
+  // Keys that fall to classical attackers make the quantum question moot; under 1024 bits they fall today.
+  const { short: shortKeys, brokenHash: badHash } = weakLinks(chain);
+  const tinyKeys = (dhBits > 0 && dhBits < 1024) || shortKeys.some((c) => c.key_type === 'RSA' && c.key_bits && c.key_bits < 1024);
+  const noForwardSecrecy = suites12.length > 0 && noFs.length === suites12.length;
+  const modernFloor = !legacy.length && !weak.length && !broken.length && !smallDh && !shortKeys.length && !badHash.length && !noForwardSecrecy;
+  const fatal = broken.length > 0 || ssl3 || tinyKeys || !(protocols['TLS 1.2'] || protocols['TLS 1.3']);
+  const reachesBrowsers = defaultPq && !h3Classical && !uneven.length && !['split', 'size'].includes(client?.large_hello);
   let grade;
   if (fatal) grade = 'F';
   else if (kex === 'pq') {
-    const clean = modernFloor && defaultPq && !untrusted && pqHandshake.verified !== false && !lowLevel;
+    const clean = modernFloor && reachesBrowsers && !untrusted && pqHandshake.verified !== false && !lowLevel;
     grade = clean && auth === 'pq' ? 'A+' : clean ? 'A' : 'B';
   } else grade = protocols['TLS 1.3'] && modernFloor ? 'C' : 'D';
 
+  const gap = kex !== 'pq' ? null
+    : pqBroken ? 'Post-quantum key exchange is offered but does not complete: clients fail to connect or fall back to a classical one.'
+      : !defaultPq && client?.error ? 'Post-quantum key exchange is supported, but current browsers cannot connect.'
+        : !defaultPq ? 'Post-quantum key exchange is supported, but current browsers get a classical one: their traffic ' +
+          'recorded today is exposed to future quantum decryption.'
+          : h3Classical || uneven.length ? 'Post-quantum key exchange works on the main address, but some browser connections stay classical.'
+            : null;
   let verdict, summary;
   if (grade === 'A+') {
     [verdict, summary] = ['Quantum-safe', 'Post-quantum key exchange and post-quantum authentication.'];
+  } else if (gap && grade !== 'F') {
+    [verdict, summary] = ['Partly quantum-safe', gap];
   } else if (kex === 'pq' && (grade === 'A' || grade === 'B')) {
     verdict = 'Quantum-safe key exchange';
     summary = auth !== 'pq'
@@ -280,16 +360,47 @@ export function assess(result) {
   return assessment;
 }
 
-function finish(grade, kex, auth, defaultGroup, findings, pqSummary, classicalSummary) {
+/**
+ * What current browsers get: measured with a browser's own ClientHello when the
+ * scan could do that (`client` is then set), otherwise what a client that offers
+ * every group gets.
+ */
+function browserView(result) {
+  const tls13 = result.tls13 || {}, client = (result.modern_client || {}).large_hello ? result.modern_client : null;
+  const group = client ? client.group ?? null : tls13.selected_pq_first ?? null;
+  return { client, group, isPq: PQ_KINDS.includes(client ? client.kind : tls13.selected_pq_first_kind) };
+}
+
+/** ML-KEM is offered, but every attempt to use it fails: then nobody is protected by it. */
+const isPqBroken = (client, handshake) => handshake.verified === false || client?.large_hello === 'size';
+
+/** Other addresses of the same name that treat browsers differently from the one scanned. */
+function unevenAddresses(result) {
+  const { isPq: pq } = browserView(result);
+  return (result.other_addresses ?? []).filter((a) => a.answered && PQ_KINDS.includes(a.kind) !== pq);
+}
+
+/** Certificates a classical attacker could forge. A root's own signature is not relied upon. */
+function weakLinks(chain) {
+  const used = chain.filter((c, i) => i === 0 || !c.self_signed);
+  return {
+    short: used.filter((c) => (c.key_type === 'RSA' && (c.key_bits || 0) < 2048) || (/^ECDSA/.test(c.key_type) && c.key_bits && c.key_bits < 224)),
+    brokenHash: used.filter((c) => /sha1|md5/i.test(c.signature_algorithm)),
+  };
+}
+
+function finish(grade, kex, auth, defaultGroup, findings, pqSummary, classicalSummary, gap = null) {
   let verdict, summary;
   if (grade === 'A+') {
     [verdict, summary] = ['Quantum-safe', 'Post-quantum key exchange and post-quantum authentication.'];
-  } else if (kex === 'pq') {
-    [verdict, summary] = ['Quantum-safe key exchange', pqSummary];
-    if (grade === 'B') summary += ' Configuration issues hold the grade back.';
   } else if (grade === 'F') {
     verdict = 'Insecure today';
     summary = 'Broken against classical attackers; quantum readiness is moot until this is fixed.';
+  } else if (gap) {
+    [verdict, summary] = ['Partly quantum-safe', gap];
+  } else if (kex === 'pq') {
+    [verdict, summary] = ['Quantum-safe key exchange', pqSummary];
+    if (grade === 'B') summary += ' Configuration issues hold the grade back.';
   } else {
     [verdict, summary] = ['Not quantum-safe', classicalSummary];
   }
@@ -322,6 +433,7 @@ function gradeSsh(ssh) {
 
   const { kex, host_keys: hostKeys, ciphers, macs } = ssh;
   const pq = kex.filter(isPq);
+  const handshake = ssh.pq_handshake || {};
   const defaultKex = ssh.modern_client_kex ?? null;
   if (pq.length) {
     add(GOOD, 'Key exchange', 'Post-quantum key exchange supported',
@@ -332,6 +444,15 @@ function gradeSsh(ssh) {
       add(INFO, 'Key exchange', 'No ML-KEM method yet',
         'Only pre-standard hybrids are offered. They are considered sound, but ' +
         'mlkem768x25519-sha256 (OpenSSH 9.9+) is the NIST-standardised choice.');
+    }
+    if (handshake.verified === true) {
+      add(GOOD, 'Key exchange', `Post-quantum handshake verified with ${str(handshake.method)}`,
+        'The scanner completed a real ML-KEM key exchange, and the server signed the result with its ' +
+        `${str(handshake.host_key)} host key. The support is working and not merely advertised.`);
+    } else if (handshake.verified === false) {
+      add(WARN, 'Key exchange', `Post-quantum handshake with ${str(handshake.method)} failed`,
+        `The server offers this method, but the key exchange could not be completed (${str(handshake.error)}). ` +
+        'Current OpenSSH clients choose it and may fail to connect.');
     }
   } else {
     add(BAD, 'Key exchange', 'No post-quantum key exchange',
@@ -370,23 +491,27 @@ function gradeSsh(ssh) {
   const auth = !pqKeys.length ? 'classical' : pqKeys.length === hostKeys.length ? 'pq' : 'partial';
   if (auth === 'classical') {
     add(INFO, 'Authentication', 'Classical host keys',
-      `${names(hostKeys)}. No post-quantum host key type is standardised for SSH yet; forging a ` +
-      'host key needs a live attack with a quantum computer and cannot be applied ' +
+      `${names(hostKeys)}. OpenSSH 10.6 added a post-quantum type (ssh-mldsa44-ed25519). This is less urgent than ` +
+      'key exchange: forging a host key needs a live attack with a quantum computer and cannot be applied ' +
       'to recorded sessions.');
   } else {
     add(GOOD, 'Authentication', 'Post-quantum host key offered', names(pqKeys));
   }
 
-  const weakAny = weakLists.some(([, list]) => list.length) || version === '1.99';
+  const shortKey = handshake.host_key === 'ssh-rsa' && handshake.host_key_bits < 2048;
+  if (shortKey) add(BAD, 'Authentication', `RSA host key below 2048 bits (${Math.trunc(handshake.host_key_bits)})`, 'Breakable classically.');
+  const weakAny = weakLists.some(([, list]) => list.length) || version === '1.99' || shortKey;
   let grade;
   if (broken.length) {
     grade = 'F';
     add(BAD, 'Ciphers', 'Broken algorithms accepted', broken.join(', '));
-  } else if (pq.length) grade = weakAny ? 'B' : auth === 'pq' ? 'A+' : 'A';
+  } else if (pq.length) grade = weakAny || handshake.verified === false ? 'B' : auth === 'pq' ? 'A+' : 'A';
   else grade = weakAny ? 'D' : 'C';
   return finish(grade, pq.length ? 'pq' : 'classical', auth, defaultKex, findings,
     'Current OpenSSH clients negotiate a post-quantum hybrid; host keys are still classical.',
-    'Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.');
+    'Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.',
+    pq.length && handshake.verified === false
+      ? 'Post-quantum key exchange is offered but does not complete: current OpenSSH clients choose it and may fail to connect.' : null);
 }
 
 /** Grade an IKEv2 gateway from its IKE_SA_INIT behaviour. */
@@ -446,8 +571,8 @@ function gradeIke(ike) {
   const weakGroups = groups.filter((g) => g.weak).map((g) => g.name);
   if (weakGroups.length) {
     add(WARN, 'Ciphers', `Weak Diffie-Hellman groups accepted: ${weakGroups.join(', ')}`,
-      'Groups below 2048 bits are within reach of classical attackers (RFC 8247 ' +
-      'says MUST NOT / SHOULD NOT).');
+      'Groups below 2048 bits are within reach of classical attackers, and groups 22 to 24 come from ' +
+      'untrusted parameters (RFC 8247 says MUST NOT / SHOULD NOT).');
   }
   if (ike.accepts_3des) add(WARN, 'Ciphers', '3DES accepted', 'A 64-bit block cipher deprecated for IKEv2.');
   if (negotiated.encryption) {
@@ -485,6 +610,11 @@ const WHAT = {
     "today's, even if a flaw is later found in the newer algorithm.",
   pq_default: 'The server picks the post-quantum group whenever the client offers one, so current ' +
     'browsers get quantum-safe key exchange automatically instead of only on request.',
+  large_hello: 'A post-quantum key share makes the first message of a connection larger than one network ' +
+    'packet. Some servers and firewalls read only the first packet or drop large messages, and then ' +
+    'current browsers fail to connect, whether or not the server supports ML-KEM.',
+  http3_pq: 'Browsers move to HTTP/3 when a site offers it. That runs over QUIC, often in separate software ' +
+    'with its own settings, so a site can be quantum-safe over TCP and not over HTTP/3.',
   tls13: 'The only TLS version that can carry ML-KEM. It also removes key exchanges without forward ' +
     'secrecy and protects the negotiation itself against downgrade attacks.',
   forward_secrecy: 'Uses a fresh, throw-away key pair for every session. Stealing or later breaking the ' +
@@ -508,8 +638,8 @@ const WHAT = {
     'transfers, from later quantum decryption.',
   ssh_mlkem: 'The NIST-standardised hybrid, mlkem768x25519-sha256, default in OpenSSH 10. Preferred ' +
     'where compliance requires FIPS-approved algorithms.',
-  ssh_pq_hostkey: 'Identifies the server with a host key a quantum computer cannot forge. No such key ' +
-    'type is standardised for SSH yet, so its absence is normal today.',
+  ssh_pq_hostkey: 'Identifies the server with a host key a quantum computer cannot forge. OpenSSH 10.6 added ' +
+    'the first such type (ML-DSA-44 combined with Ed25519), so its absence is still normal.',
   ike_addke: 'Adds an ML-KEM exchange on top of the classical Diffie-Hellman when the tunnel is set up ' +
     '(RFC 9370). The tunnel keys depend on both, so recorded VPN traffic stays safe from a ' +
     'future quantum computer.',
@@ -530,7 +660,10 @@ function tlsFeatures(result, assessment) {
   const groups = (tls13.groups ?? []).filter((g) => g.supported);
   const pq = groups.filter(isPq);
   const hybrids = groups.filter((g) => g.kind === 'pq-hybrid');
-  const defaultPq = PQ_KINDS.includes(tls13.selected_pq_first_kind);
+  const { group: defaultGroup, isPq: defaultPq, client } = browserView(result), pqBroken = isPqBroken(client, pqHandshake);
+  const working = pq.filter((g) => g.verified === true || g.name === (pqHandshake.verified === true ? pqHandshake.group : null));
+  const failing = pq.filter((g) => g.verified === false || g.name === (pqHandshake.verified === false ? pqHandshake.group : null));
+  const h3 = result.http3 || {}, h3Pq = PQ_KINDS.includes(h3.kind), uneven = unevenAddresses(result);
   const suites13 = tls13.ciphers ?? [], suites12 = tls12.ciphers ?? [];
   const suites = [...suites13, ...suites12];
   const noFs = suites12.filter((c) => !c.forward_secrecy);
@@ -540,26 +673,37 @@ function tlsFeatures(result, assessment) {
   const allStrong = strong.length === suites.length;
   const sha384 = suites.find((c) => c.name.endsWith('SHA384'));
   const best = Math.max(0, ...pq.map((g) => mlkemLevel(g.name)));
-  const chosen = defaultPq ? mlkemLevel(tls13.selected_pq_first) : 0;
+  const chosen = defaultPq ? mlkemLevel(defaultGroup) : 0;
   const low = best === 512 || chosen === 512;
+  // CNSA 2.0 clients are not browsers: they offer ML-KEM-1024, so ask what a client offering every group gets.
+  const top = PQ_KINDS.includes(tls13.selected_pq_first_kind) ? mlkemLevel(tls13.selected_pq_first) : 0;
   const aes256sha384 = suites13.some((c) => c.name === 'TLS_AES_256_GCM_SHA384');
   return [
-    feature('pq_kex', 'Post-quantum key exchange (ML-KEM)', !pq.length ? NO : pqHandshake.verified === false ? PARTIAL : YES,
+    feature('pq_kex', 'Post-quantum key exchange (ML-KEM)', !pq.length ? NO : failing.length ? PARTIAL : YES,
       !pq.length ? 'No ML-KEM group accepted.'
-        : names(pq) + (pqHandshake.verified === true ? `. Verified by a completed handshake with ${str(pqHandshake.group)}.`
-          : pqHandshake.verified === false ? `. The handshake with ${str(pqHandshake.group)} failed.` : '')),
+        : names(pq) + (working.length ? `. Verified by a completed handshake with ${names(working)}.` : '') +
+          (failing.length ? `. The handshake with ${names(failing)} failed.` : '')),
     feature('hybrid', 'Hybrid key exchange', hybrids.length ? YES : NO,
       hybrids.length ? names(hybrids) : pq.length ? 'Only pure ML-KEM is offered.' : 'Not available.'),
     feature('pq_default', 'Post-quantum by default',
-      !defaultPq ? NO : tls13.pq_enforced ? YES : PARTIAL,
+      !defaultPq ? NO : tls13.pq_enforced && !uneven.length && !pqBroken ? YES : PARTIAL,
       defaultPq
-        ? (tls13.pq_enforced ? 'Chosen even when the client ranks classical groups first.'
+        ? pqBroken ? 'Chosen, but the key exchange does not complete.' : uneven.length ? `Not on every address: ${uneven.map((a) => a.address).join(', ')} does not offer it.`
+        : (tls13.pq_enforced ? 'Chosen even when the client ranks classical groups first.'
           : 'Chosen when the client lists it first, as browsers do.')
-        : pq.length ? `Supported, but the server chose ${str(tls13.selected_pq_first)}.` : 'Not available.'),
+        : pq.length ? (client?.error ? 'Supported, but current browsers cannot connect.' : `Supported, but current browsers get ${str(defaultGroup || client?.version)}.`)
+          : 'Not available.'),
+    feature('large_hello', 'Accepts post-quantum sized requests',
+      { ok: YES, split: PARTIAL, size: NO }[client?.large_hello] ?? UNKNOWN,
+      { ok: 'A browser-sized ClientHello sent in two pieces was read correctly.', split: 'Only when the request arrives in one piece.',
+        size: 'A ClientHello with an ML-KEM key share is dropped.' }[client?.large_hello] ?? 'Not tested.'),
+    ...((result.http || {}).http3 ? [feature('http3_pq', 'Post-quantum over HTTP/3', !h3.group ? UNKNOWN : h3Pq ? YES : NO,
+      h3.group ? `The QUIC endpoint picks ${str(h3.group)}.` : `Advertised, but not checked${h3.error ? ` (${str(h3.error)})` : ''}.`)] : []),
     feature('tls13', 'TLS 1.3', protocols['TLS 1.3'] ? YES : NO,
       protocols['TLS 1.3'] ? 'Enabled.' : 'Not enabled; ML-KEM cannot be negotiated.'),
-    feature('forward_secrecy', 'Forward secrecy', !hasFs ? NO : noFs.length ? PARTIAL : YES,
+    feature('forward_secrecy', 'Forward secrecy', !hasFs ? NO : noFs.length || result.key_reuse ? PARTIAL : YES,
       !hasFs ? 'Not available.'
+        : result.key_reuse ? 'Weakened: the server uses the same key for more than one connection.'
         : noFs.length ? `${noFs.length} cipher suite(s) without it are still accepted.`
           : 'Every accepted cipher suite provides it.'),
     feature('pq_auth', 'Post-quantum certificate (ML-DSA / SLH-DSA)',
@@ -573,10 +717,10 @@ function tlsFeatures(result, assessment) {
     feature('mlkem_level', 'ML-KEM security level', !best ? NO : low ? PARTIAL : YES,
       !best ? 'No ML-KEM group accepted.'
         : `Strongest offered: ML-KEM-${best} (NIST category ${CATEGORY[best]}).` +
-          (defaultPq ? ` Modern clients get ${str(tls13.selected_pq_first)} (category ${CATEGORY[chosen]}).` : '')),
-    feature('cnsa2', 'CNSA 2.0 key exchange (ML-KEM-1024)', best !== 1024 ? NO : chosen === 1024 && aes256sha384 ? YES : PARTIAL,
+          (defaultPq ? ` Chosen for modern clients: ${str(defaultGroup)} (category ${CATEGORY[chosen]}).` : '')),
+    feature('cnsa2', 'CNSA 2.0 key exchange (ML-KEM-1024)', best !== 1024 ? NO : top === 1024 && aes256sha384 ? YES : PARTIAL,
       best !== 1024 ? 'No ML-KEM-1024 group accepted.'
-        : chosen !== 1024 ? `ML-KEM-1024 is accepted, but modern clients get ${str(tls13.selected_pq_first)}.`
+        : top !== 1024 ? `ML-KEM-1024 is accepted, but a client that offers every group gets ${str(tls13.selected_pq_first)}.`
           : aes256sha384 ? 'ML-KEM-1024 is preferred, with AES-256 and SHA-384. Certificates are not part of this line.'
             : 'ML-KEM-1024 is preferred, but TLS_AES_256_GCM_SHA384 is not accepted.'),
   ];
@@ -586,13 +730,16 @@ function sshFeatures({ ssh }) {
   const kex = ssh.kex ?? [];
   const pq = kex.filter(isPq);
   const mlkem = kex.filter((k) => k.name.includes('mlkem'));
+  const handshake = ssh.pq_handshake || {};
   const pqKeys = (ssh.host_keys ?? []).filter((k) => k.kind === 'pq');
   const ciphers = ssh.ciphers ?? [];
   const strong = ciphers.filter((c) => c.key_bits >= 256);
   const allStrong = strong.length === ciphers.length;
   return [
-    feature('ssh_pq_kex', 'Post-quantum hybrid key exchange', pq.length ? YES : NO,
-      pq.length ? names(pq) : 'Only classical methods are offered.'),
+    feature('ssh_pq_kex', 'Post-quantum hybrid key exchange', !pq.length ? NO : handshake.verified === false ? PARTIAL : YES,
+      !pq.length ? 'Only classical methods are offered.'
+        : names(pq) + (handshake.verified === true ? `. Verified by a completed handshake with ${str(handshake.method)}.`
+          : handshake.verified === false ? `. The handshake with ${str(handshake.method)} failed.` : '')),
     feature('ssh_mlkem', 'ML-KEM hybrid (FIPS 203)', mlkem.length ? YES : NO,
       mlkem.length ? names(mlkem) : pq.length ? 'Only the earlier NTRU Prime hybrid.' : 'Not available.'),
     feature('ssh_pq_hostkey', 'Post-quantum host key', pqKeys.length ? YES : NO,

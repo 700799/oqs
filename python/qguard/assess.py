@@ -4,27 +4,65 @@ Grading scale (documented in README.md and on the site):
 
   A+  Post-quantum key exchange negotiated by default AND a post-quantum
       (or composite) certificate chain, with no legacy protocol baggage.
-  A   Post-quantum key exchange negotiated by default with modern clients;
-      only TLS 1.2+ and no broken ciphers.
+  A   Post-quantum key exchange negotiated by default with modern clients,
+      over TCP and HTTP/3; only TLS 1.2+ and no weak ciphers or keys.
   B   Post-quantum key exchange is available, but something undermines it:
-      legacy protocols/ciphers still enabled, an untrusted certificate, or
-      the server only picks the PQ group when the client insists.
+      legacy protocols/ciphers still enabled, an untrusted certificate, keys
+      that are breakable classically, or current browsers do not get it
+      (on every address, over HTTP/3, or when their request is split).
   C   No post-quantum key exchange (or only obsolete draft Kyber), but an
       otherwise modern TLS 1.3 configuration.
   D   No post-quantum key exchange and a dated configuration (no TLS 1.3,
       TLS 1.0/1.1 enabled, weak ciphers, or no forward secrecy).
   F   Broken today, quantum computer or not: SSL 3.0, no TLS 1.2+, or
-      NULL/export/anonymous cipher suites.
+      NULL/export/anonymous cipher suites, or RSA/DH keys under 1024 bits.
+
+Output is kept identical (keys, key order, strings) to src/assess.js.
 """
 
 import re
 from datetime import datetime, timezone
 
 GOOD, INFO, WARN, BAD = "good", "info", "warn", "bad"
+PQ_KINDS = ("pq-hybrid", "pq")
 
 
 def _finding(severity, area, title, detail):
     return {"severity": severity, "area": area, "title": title, "detail": detail}
+
+
+def _names(items):
+    return ", ".join(i["name"] for i in items)
+
+
+def _browser_view(result):
+    """What current browsers get: measured with a browser's own ClientHello when the scan
+    could do that (`client` is then set), otherwise what a client that offers every group
+    gets. Returns (client or None, group name, is it post-quantum?)."""
+    tls13, client = result.get("tls13") or {}, result.get("modern_client") or {}
+    if client.get("large_hello"):
+        return client, client.get("group"), client.get("kind") in PQ_KINDS
+    return None, tls13.get("selected_pq_first"), tls13.get("selected_pq_first_kind") in PQ_KINDS
+
+
+def _uneven_addresses(result):
+    """Other addresses of the same name that treat browsers differently from the one scanned."""
+    is_pq = _browser_view(result)[2]
+    return [a for a in result.get("other_addresses") or [] if a["answered"] and (a["kind"] in PQ_KINDS) != is_pq]
+
+
+def _pq_broken(client, handshake):
+    """ML-KEM is offered, but every attempt to use it fails: then nobody is protected by it."""
+    return handshake.get("verified") is False or bool(client and client["large_hello"] == "size")
+
+
+def _weak_links(chain):
+    """Certificates a classical attacker could forge: (key too short, broken hash).
+    A root's own signature is not relied upon."""
+    used = [c for i, c in enumerate(chain) if i == 0 or not c["self_signed"]]
+    short = [c for c in used if (c["key_type"] == "RSA" and (c.get("key_bits") or 0) < 2048)
+             or (c["key_type"].startswith("ECDSA") and c.get("key_bits") and c["key_bits"] < 224)]
+    return short, [c for c in used if re.search("sha1|md5", c["signature_algorithm"], re.I)]
 
 
 def assess(result):
@@ -33,15 +71,16 @@ def assess(result):
     tls13 = result.get("tls13") or {}
     tls12 = result.get("tls12") or {}
     groups = [g for g in tls13.get("groups", []) if g["supported"]]
-    pq_groups = [g for g in groups if g["kind"] in ("pq-hybrid", "pq")]
+    pq_groups = [g for g in groups if g["kind"] in PQ_KINDS]
     draft_groups = [g for g in groups if g["kind"] == "pq-draft"]
-    default_group = tls13.get("selected_pq_first")
-    default_kind = tls13.get("selected_pq_first_kind")
+    client, default_group, default_pq = _browser_view(result)
     pq_handshake = tls13.get("pq_handshake") or {}
     pq_names = [g["name"] for g in pq_groups]
     best = max([0] + [_mlkem_level(g) for g in pq_names])
     # ML-KEM-512 as the only or the preferred parameter set holds the grade back.
-    low_level = best == 512 or (default_kind in ("pq-hybrid", "pq") and _mlkem_level(default_group) == 512)
+    low_level = best == 512 or (default_pq and _mlkem_level(default_group) == 512)
+
+    pq_broken = _pq_broken(client, pq_handshake)
 
     # ---------------- key exchange ----------------
     if pq_groups:
@@ -49,12 +88,20 @@ def assess(result):
         names = ", ".join(g["name"] for g in pq_groups)
         findings.append(_finding(GOOD, "Key exchange", "Post-quantum key exchange supported",
                                  "TLS 1.3 groups offering ML-KEM (FIPS 203): %s." % names))
-        if default_kind in ("pq-hybrid", "pq"):
+        if default_pq and pq_broken:
+            findings.append(_finding(INFO, "Key exchange", "Server chooses %s for modern clients" % default_group,
+                                     "That protects no one until the key exchange completes; see the warnings."))
+        elif default_pq:
             findings.append(_finding(GOOD, "Key exchange", "Modern clients get %s" % default_group,
                                      "When a client lists post-quantum groups first (as current Chrome, Firefox, "
                                      "Edge and Safari do), the server selects %s. Traffic recorded today cannot be "
                                      "decrypted later by a quantum computer." % default_group))
-        else:
+        elif client and not client.get("error") and not any(g["name"] == "X25519MLKEM768" for g in pq_groups):
+            findings.append(_finding(WARN, "Key exchange", "Current browsers get a classical key exchange",
+                                     "The server supports ML-KEM only through %s, which browsers do not offer. They "
+                                     "offer X25519MLKEM768 and end up with %s."
+                                     % (names, default_group or client.get("version"))))
+        elif not (client and client.get("error")):
             findings.append(_finding(WARN, "Key exchange", "Server prefers a classical group",
                                      "ML-KEM is supported, but the server chose %s even when post-quantum groups "
                                      "were listed first." % (default_group or "a classical group")))
@@ -62,7 +109,7 @@ def assess(result):
             findings.append(_finding(GOOD, "Key exchange", "Server enforces post-quantum preference",
                                      "Even when the client ranks classical groups first, the server picks %s."
                                      % tls13.get("selected_classical_first")))
-        elif default_kind in ("pq-hybrid", "pq"):
+        elif default_pq:
             findings.append(_finding(INFO, "Key exchange", "Group choice follows the client's order",
                                      "A client that lists classical groups first gets %s. Fine for browsers, "
                                      "which rank ML-KEM hybrids first." % tls13.get("selected_classical_first")))
@@ -70,17 +117,6 @@ def assess(result):
             findings.append(_finding(INFO, "Key exchange", "Pure ML-KEM only, no hybrid",
                                      "Hybrids keep a classical safety net in case ML-KEM is ever weakened; "
                                      "most guidance (IETF, BSI, ANSSI) currently recommends hybrids."))
-        if pq_handshake.get("verified") is True:
-            findings.append(_finding(GOOD, "Key exchange",
-                                     "Post-quantum handshake verified with %s" % pq_handshake.get("group"),
-                                     "The scanner completed a real ML-KEM key exchange with the server and decrypted "
-                                     "its reply, so the support is working and not merely advertised."))
-        elif pq_handshake.get("verified") is False:
-            findings.append(_finding(WARN, "Key exchange",
-                                     "Post-quantum handshake with %s failed" % pq_handshake.get("group"),
-                                     "The server names this group, but the key exchange could not be completed (%s) "
-                                     "while a classical handshake worked. Clients offering ML-KEM may fail to "
-                                     "connect or fall back." % pq_handshake.get("error")))
         strongest = ", ".join(g for g in pq_names if _mlkem_level(g) == best)
         if best == 512:
             findings.append(_finding(WARN, "Key exchange", "Only ML-KEM-512 is offered",
@@ -96,8 +132,26 @@ def assess(result):
             findings.append(_finding(INFO, "Key exchange",
                                      "Key exchange strength: ML-KEM-%d (NIST category %d)" % (best, CATEGORY[best]),
                                      "Strongest group offered: %s.%s" % (
-                                         strongest, " Modern clients get %s." % default_group
-                                         if default_kind in ("pq-hybrid", "pq") else "")))
+                                         strongest, " Chosen for modern clients: %s." % default_group
+                                         if default_pq else "")))
+        if pq_handshake.get("verified") is True:
+            also = [g for g in pq_groups if g.get("verified") is True and g["name"] != pq_handshake.get("group")]
+            findings.append(_finding(GOOD, "Key exchange",
+                                     "Post-quantum handshake verified with %s" % pq_handshake.get("group"),
+                                     "The scanner completed a real ML-KEM key exchange with the server and decrypted "
+                                     "its reply, so the support is working and not merely advertised."
+                                     + (" Also verified: %s." % _names(also) if also else "")))
+        elif pq_handshake.get("verified") is False:
+            findings.append(_finding(WARN, "Key exchange",
+                                     "Post-quantum handshake with %s failed" % pq_handshake.get("group"),
+                                     "The server names this group, but the key exchange could not be completed (%s) "
+                                     "while a classical handshake worked. Clients offering ML-KEM may fail to "
+                                     "connect or fall back." % pq_handshake.get("error")))
+        failing = [g for g in pq_groups if g.get("verified") is False and g["name"] != pq_handshake.get("group")]
+        if failing:
+            findings.append(_finding(WARN, "Key exchange", "Advertised but not working: %s" % _names(failing),
+                                     "The server names these groups, but the key exchange with them could not be "
+                                     "completed. Clients that choose one fail to connect."))
     elif draft_groups:
         kex = "pq-draft"
         findings.append(_finding(WARN, "Key exchange", "Only obsolete draft Kyber is offered",
@@ -120,6 +174,33 @@ def assess(result):
                                  "%s can be retired; clients use the final ML-KEM code points."
                                  % ", ".join(g["name"] for g in draft_groups)))
 
+    if client and client.get("error") and not client.get("group"):
+        findings.append(_finding(WARN, "Key exchange", "Current browsers cannot connect",
+                                 "The server refused a ClientHello like the one browsers send (%s). It needs a key "
+                                 "exchange group, cipher suite or certificate type that they do not offer."
+                                 % client["error"]))
+    if client and client["large_hello"] == "split":
+        findings.append(_finding(WARN, "Key exchange", "Breaks when the ClientHello arrives in pieces",
+                                 "A post-quantum key share makes the first message larger than one network packet. "
+                                 "This server, or a device in front of it, reads only the first piece, so current "
+                                 "browsers can fail to connect (tldr.fail)."))
+    elif client and client["large_hello"] == "size":
+        findings.append(_finding(WARN, "Key exchange", "Rejects a ClientHello with an ML-KEM key share",
+                                 "The same request works without the key share. The server, or a device in front of "
+                                 "it, drops large messages. Current browsers send this key share to every site and "
+                                 "can fail to connect."))
+    uneven = _uneven_addresses(result)
+    if uneven:
+        findings.append(_finding(WARN, "Key exchange", "Server addresses are set up differently",
+                                 "%s gives current browsers %s, but %s. Which one a visitor reaches depends on "
+                                 "their network." % (result.get("address"), default_group or "no TLS 1.3 group", ", ".join(
+                                     "%s gives %s" % (a["address"], a["group"] or "no TLS 1.3 group") for a in uneven))))
+    if result.get("key_reuse"):
+        findings.append(_finding(WARN, "Key exchange", "Key exchange keys are reused",
+                                 "The server sent the same Diffie-Hellman public key on more than one connection. It "
+                                 "should be thrown away after each: whoever breaks a reused key can read every "
+                                 "session that used it."))
+
     # ---------------- legacy protocols ----------------
     legacy = [v for v in ("SSL 3.0", "TLS 1.0", "TLS 1.1") if protocols.get(v)]
     if legacy:
@@ -129,8 +210,14 @@ def assess(result):
                                  "negotiate post-quantum key exchange."))
     if protocols.get("TLS 1.2") and pq_groups:
         findings.append(_finding(INFO, "Protocols", "TLS 1.2 fallback is classical-only",
-                                 "Clients that cannot speak TLS 1.3 still connect with classical ECDHE/RSA. "
-                                 "TLS 1.3's downgrade protection stops an attacker forcing this on modern clients."))
+                                 "Clients that cannot speak TLS 1.3 still connect with classical ECDHE/RSA."
+                                 + ("" if tls12.get("downgrade_marker") is False else " TLS 1.3's downgrade "
+                                    "protection stops an attacker forcing this on modern clients.")))
+    if protocols.get("TLS 1.3") and tls12.get("downgrade_marker") is False:
+        findings.append(_finding(WARN, "Protocols", "Downgrade protection is missing",
+                                 "When a TLS 1.3 server answers with TLS 1.2 it must mark the reply (RFC 8446 section "
+                                 "4.1.3), so that a client can tell when an attacker removed TLS 1.3 from the "
+                                 "negotiation. This server does not."))
     if not protocols.get("TLS 1.3") and not protocols.get("TLS 1.2"):
         findings.append(_finding(BAD, "Protocols", "No TLS 1.2 or 1.3", "Only obsolete protocol versions are accepted."))
 
@@ -145,12 +232,22 @@ def assess(result):
         findings.append(_finding(WARN, "Ciphers", "Weak cipher suites accepted", ", ".join(weak)))
     if no_fs:
         findings.append(_finding(WARN, "Ciphers", "Cipher suites without forward secrecy (%d)" % len(no_fs),
-                                 "Static RSA key transport: anyone who later factors the certificate key (Shor's "
-                                 "algorithm) can decrypt every recorded session. " + ", ".join(no_fs[:6])
+                                 "The certificate key itself protects the session key: anyone who later breaks it "
+                                 "(Shor's algorithm) can decrypt every recorded session. " + ", ".join(no_fs[:6])
                                  + (" ..." if len(no_fs) > 6 else "")))
-    if tls12.get("dh_bits") and tls12["dh_bits"] < 2048:
-        findings.append(_finding(WARN, "Ciphers", "Small Diffie-Hellman group (%d bits)" % tls12["dh_bits"],
+    dh_bits = tls12.get("dh_bits") or 0
+    small_dh = 0 < dh_bits < 2048
+    if small_dh:
+        findings.append(_finding(BAD if dh_bits < 1024 else WARN, "Ciphers",
+                                 "Small Diffie-Hellman group (%d bits)" % dh_bits,
                                  "Finite-field DH below 2048 bits is weak even against classical attackers."))
+    if "secp192r1" in tls12.get("curves", []):
+        findings.append(_finding(WARN, "Ciphers", "Small elliptic curve accepted (secp192r1)",
+                                 "About 96 bits of security against classical attackers."))
+    if (tls12.get("kex_signature") or "").endswith("sha1"):
+        findings.append(_finding(WARN, "Ciphers", "TLS 1.2 key exchange signed with SHA-1 (%s)" % tls12["kex_signature"],
+                                 "SHA-1 collisions are practical. The server chose it although stronger hashes were "
+                                 "offered first."))
 
     all_suites = tls13.get("ciphers", []) + suites12
     if all_suites:
@@ -173,6 +270,7 @@ def assess(result):
     cert = result.get("certificate") or {}
     chain = [c for c in cert.get("chain", []) if "error" not in c]
     auth = "unknown"
+    short_keys, bad_hash = _weak_links(chain)
     if chain:
         leaf = chain[0]
         leaf_pq = leaf["key_post_quantum"]
@@ -195,13 +293,17 @@ def assess(result):
             findings.append(_finding(INFO, "Authentication", "Classical certificate (%s%s)" % (leaf["key_type"], bits),
                                      "Signed with %s. A future quantum computer could forge this identity, but "
                                      "that needs a live attack at that time and cannot be applied retroactively "
-                                     "to today's traffic. Publicly trusted CAs do not issue ML-DSA certificates "
-                                     "yet, so this is expected for now." % leaf["signature_algorithm"]))
-        if leaf["key_type"] == "RSA" and (leaf.get("key_bits") or 0) < 2048:
-            findings.append(_finding(BAD, "Authentication", "RSA key below 2048 bits", "Breakable classically."))
-        if "sha1" in leaf["signature_algorithm"].lower() or "md5" in leaf["signature_algorithm"].lower():
+                                     "to today's traffic. Post-quantum certificates are still at the trial "
+                                     "stage in the public Web PKI, so this is expected for now." % leaf["signature_algorithm"]))
+        if short_keys:
+            findings.append(_finding(BAD, "Authentication", "RSA key below 2048 bits"
+                                     if leaf in short_keys and leaf["key_type"] == "RSA" else "Certificate key too short",
+                                     "Breakable classically: %s." % "; ".join(
+                                         "%s, %d bits" % (_describe_link(c, chain), c.get("key_bits") or 0)
+                                         for c in short_keys)))
+        if bad_hash:
             findings.append(_finding(BAD, "Authentication", "Certificate signed with a broken hash",
-                                     leaf["signature_algorithm"]))
+                                     "%s." % "; ".join(_describe_link(c, chain) for c in bad_hash)))
         try:
             days = (datetime.fromisoformat(leaf["not_after"]) - datetime.now(timezone.utc)).days
             if days < 0:
@@ -216,23 +318,39 @@ def assess(result):
 
     # ---------------- transport extras ----------------
     http = result.get("http") or {}
-    if http.get("http3"):
-        findings.append(_finding(INFO, "Transport", "HTTP/3 (QUIC) advertised",
-                                 "This scan covers TLS over TCP. QUIC uses the same TLS 1.3 library on most "
-                                 "stacks, so its group support is normally identical, but it was not probed."))
+    h3 = result.get("http3") or {}
+    h3_classical = bool(h3.get("group")) and h3.get("kind") not in PQ_KINDS
+    if h3_classical and default_pq:
+        findings.append(_finding(WARN, "Transport", "Post-quantum protection is lost over HTTP/3",
+                                 "Browsers get %s over TCP, but the HTTP/3 (QUIC) endpoint the site sends them to "
+                                 "picks %s. Once a browser switches to HTTP/3, its traffic can be recorded and "
+                                 "decrypted later." % (default_group, h3["group"])))
+    elif h3.get("group"):
+        findings.append(_finding(INFO if h3_classical else GOOD, "Transport", "HTTP/3 (QUIC) uses %s" % h3["group"],
+                                 "Asked over UDP with the groups current browsers offer."))
+    elif http.get("http3"):
+        findings.append(_finding(INFO, "Transport", "HTTP/3 (QUIC) advertised but not checked",
+                                 ("The QUIC endpoint gave no usable answer (%s). " % h3["error"] if h3.get("error")
+                                  else "It was not probed. ")
+                                 + "Its key exchange can differ from the one over TCP."))
     if http and http.get("status") and not http.get("hsts"):
         findings.append(_finding(INFO, "Transport", "No HSTS header",
                                  "Without Strict-Transport-Security a network attacker can keep first visits "
                                  "on plain HTTP, bypassing TLS entirely."))
 
     # ---------------- grade ----------------
-    modern_floor = not legacy and not weak and not broken
-    fatal = bool(broken) or "SSL 3.0" in legacy or not (protocols.get("TLS 1.2") or protocols.get("TLS 1.3"))
+    # Keys that fall to classical attackers make the quantum question moot; under 1024 bits they fall today.
+    tiny_keys = 0 < dh_bits < 1024 or any(c["key_type"] == "RSA" and c.get("key_bits") and c["key_bits"] < 1024
+                                          for c in short_keys)
+    no_forward_secrecy = bool(suites12) and len(no_fs) == len(suites12)
+    modern_floor = not (legacy or weak or broken or small_dh or short_keys or bad_hash or no_forward_secrecy)
+    reaches_browsers = (default_pq and not h3_classical and not uneven
+                        and not (client and client["large_hello"] in ("split", "size")))
+    fatal = bool(broken) or "SSL 3.0" in legacy or tiny_keys or not (protocols.get("TLS 1.2") or protocols.get("TLS 1.3"))
     if fatal:
         grade = "F"
     elif kex == "pq":
-        default_pq = default_kind in ("pq-hybrid", "pq")
-        clean = (modern_floor and default_pq and cert.get("trusted") is not False
+        clean = (modern_floor and reaches_browsers and cert.get("trusted") is not False
                  and pq_handshake.get("verified") is not False and not low_level)
         if clean and auth == "pq":
             grade = "A+"
@@ -245,8 +363,22 @@ def assess(result):
     else:
         grade = "D"
 
+    gap = None
+    if kex == "pq":
+        if pq_broken:
+            gap = ("Post-quantum key exchange is offered but does not complete: clients fail to connect or fall back "
+                   "to a classical one.")
+        elif not default_pq and client and client.get("error"):
+            gap = "Post-quantum key exchange is supported, but current browsers cannot connect."
+        elif not default_pq:
+            gap = ("Post-quantum key exchange is supported, but current browsers get a classical one: their traffic "
+                   "recorded today is exposed to future quantum decryption.")
+        elif h3_classical or uneven:
+            gap = "Post-quantum key exchange works on the main address, but some browser connections stay classical."
     if grade == "A+":
         verdict, summary = "Quantum-safe", "Post-quantum key exchange and post-quantum authentication."
+    elif gap and grade != "F":
+        verdict, summary = "Partly quantum-safe", gap
     elif kex == "pq" and grade in ("A", "B"):
         verdict = "Quantum-safe key exchange"
         summary = ("Confidentiality is protected against harvest-now-decrypt-later. "
@@ -276,16 +408,18 @@ def assess(result):
     return assessment
 
 
-def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary):
+def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary, gap=None):
     if grade == "A+":
         verdict, summary = "Quantum-safe", "Post-quantum key exchange and post-quantum authentication."
+    elif grade == "F":
+        verdict = "Insecure today"
+        summary = "Broken against classical attackers; quantum readiness is moot until this is fixed."
+    elif gap:
+        verdict, summary = "Partly quantum-safe", gap
     elif kex == "pq":
         verdict, summary = "Quantum-safe key exchange", pq_summary
         if grade == "B":
             summary += " Configuration issues hold the grade back."
-    elif grade == "F":
-        verdict = "Insecure today"
-        summary = "Broken against classical attackers; quantum readiness is moot until this is fixed."
     else:
         verdict, summary = "Not quantum-safe", classical_summary
     order = {BAD: 0, WARN: 1, GOOD: 2, INFO: 3}
@@ -314,8 +448,9 @@ def _assess_ssh(result):
                                  "The banner announces 1.99, meaning SSH-1 clients are accepted."))
 
     kex = ssh["kex"]
-    pq = [k for k in kex if k["kind"] in ("pq-hybrid", "pq")]
+    pq = [k for k in kex if k["kind"] in PQ_KINDS]
     default = ssh.get("modern_client_kex")
+    handshake = ssh.get("pq_handshake") or {}
     if pq:
         kex_state = "pq"
         findings.append(_finding(GOOD, "Key exchange", "Post-quantum key exchange supported",
@@ -326,6 +461,16 @@ def _assess_ssh(result):
             findings.append(_finding(INFO, "Key exchange", "No ML-KEM method yet",
                                      "Only pre-standard hybrids are offered. They are considered sound, but "
                                      "mlkem768x25519-sha256 (OpenSSH 9.9+) is the NIST-standardised choice."))
+        if handshake.get("verified") is True:
+            findings.append(_finding(GOOD, "Key exchange",
+                                     "Post-quantum handshake verified with %s" % handshake["method"],
+                                     "The scanner completed a real ML-KEM key exchange, and the server signed the "
+                                     "result with its %s host key. The support is working and not merely advertised."
+                                     % handshake["host_key"]))
+        elif handshake.get("verified") is False:
+            findings.append(_finding(WARN, "Key exchange", "Post-quantum handshake with %s failed" % handshake["method"],
+                                     "The server offers this method, but the key exchange could not be completed (%s). "
+                                     "Current OpenSSH clients choose it and may fail to connect." % handshake["error"]))
     else:
         kex_state = "classical"
         findings.append(_finding(BAD, "Key exchange", "No post-quantum key exchange",
@@ -360,24 +505,30 @@ def _assess_ssh(result):
     auth = "pq" if pq_keys and len(pq_keys) == len(ssh["host_keys"]) else "partial" if pq_keys else "classical"
     if auth == "classical":
         findings.append(_finding(INFO, "Authentication", "Classical host keys",
-                                 "%s. No post-quantum host key type is standardised for SSH yet; forging a "
-                                 "host key needs a live attack with a quantum computer and cannot be applied "
-                                 "to recorded sessions." % ", ".join(k["name"] for k in ssh["host_keys"])))
+                                 "%s. OpenSSH 10.6 added a post-quantum type (ssh-mldsa44-ed25519). This is less "
+                                 "urgent than key exchange: forging a host key needs a live attack with a quantum "
+                                 "computer and cannot be applied to recorded sessions." % ", ".join(k["name"] for k in ssh["host_keys"])))
     else:
         findings.append(_finding(GOOD, "Authentication", "Post-quantum host key offered",
                                  ", ".join(k["name"] for k in pq_keys)))
 
-    weak_any = weak_kex or weak_keys or weak_ciphers or weak_macs or version == "1.99"
+    short_key = handshake.get("host_key") == "ssh-rsa" and handshake["host_key_bits"] < 2048
+    if short_key:
+        findings.append(_finding(BAD, "Authentication", "RSA host key below 2048 bits (%d)" % handshake["host_key_bits"],
+                                 "Breakable classically."))
+    weak_any = weak_kex or weak_keys or weak_ciphers or weak_macs or version == "1.99" or short_key
     if broken:
         grade = "F"
         findings.append(_finding(BAD, "Ciphers", "Broken algorithms accepted", ", ".join(broken)))
     elif kex_state == "pq":
-        grade = "B" if weak_any else ("A+" if auth == "pq" else "A")
+        grade = "B" if weak_any or handshake.get("verified") is False else ("A+" if auth == "pq" else "A")
     else:
         grade = "D" if weak_any else "C"
     return _finish(grade, kex_state, auth, default, findings,
                    "Current OpenSSH clients negotiate a post-quantum hybrid; host keys are still classical.",
-                   "Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.")
+                   "Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.",
+                   "Post-quantum key exchange is offered but does not complete: current OpenSSH clients choose it and "
+                   "may fail to connect." if pq and handshake.get("verified") is False else None)
 
 
 def assess_ike(result):
@@ -435,8 +586,8 @@ def _assess_ike(result):
     weak_groups = [g["name"] for g in groups if g["weak"]]
     if weak_groups:
         findings.append(_finding(WARN, "Ciphers", "Weak Diffie-Hellman groups accepted: %s" % ", ".join(weak_groups),
-                                 "Groups below 2048 bits are within reach of classical attackers (RFC 8247 "
-                                 "says MUST NOT / SHOULD NOT)."))
+                                 "Groups below 2048 bits are within reach of classical attackers, and groups 22 to 24 "
+                                 "come from untrusted parameters (RFC 8247 says MUST NOT / SHOULD NOT)."))
     if ike["accepts_3des"]:
         findings.append(_finding(WARN, "Ciphers", "3DES accepted", "A 64-bit block cipher deprecated for IKEv2."))
     bits = negotiated.get("encryption_bits")
@@ -478,6 +629,11 @@ WHAT = {
               "today's, even if a flaw is later found in the newer algorithm.",
     "pq_default": "The server picks the post-quantum group whenever the client offers one, so current "
                   "browsers get quantum-safe key exchange automatically instead of only on request.",
+    "large_hello": "A post-quantum key share makes the first message of a connection larger than one network "
+                   "packet. Some servers and firewalls read only the first packet or drop large messages, and then "
+                   "current browsers fail to connect, whether or not the server supports ML-KEM.",
+    "http3_pq": "Browsers move to HTTP/3 when a site offers it. That runs over QUIC, often in separate software "
+                "with its own settings, so a site can be quantum-safe over TCP and not over HTTP/3.",
     "tls13": "The only TLS version that can carry ML-KEM. It also removes key exchanges without forward "
              "secrecy and protects the negotiation itself against downgrade attacks.",
     "forward_secrecy": "Uses a fresh, throw-away key pair for every session. Stealing or later breaking the "
@@ -502,8 +658,8 @@ WHAT = {
                   "transfers, from later quantum decryption.",
     "ssh_mlkem": "The NIST-standardised hybrid, mlkem768x25519-sha256, default in OpenSSH 10. Preferred "
                  "where compliance requires FIPS-approved algorithms.",
-    "ssh_pq_hostkey": "Identifies the server with a host key a quantum computer cannot forge. No such key "
-                      "type is standardised for SSH yet, so its absence is normal today.",
+    "ssh_pq_hostkey": "Identifies the server with a host key a quantum computer cannot forge. OpenSSH 10.6 added "
+                      "the first such type (ML-DSA-44 combined with Ed25519), so its absence is still normal.",
     "ike_addke": "Adds an ML-KEM exchange on top of the classical Diffie-Hellman when the tunnel is set up "
                  "(RFC 9370). The tunnel keys depend on both, so recorded VPN traffic stays safe from a "
                  "future quantum computer.",
@@ -524,37 +680,62 @@ def tls_features(result, assessment):
     tls13 = result.get("tls13") or {}
     tls12 = result.get("tls12") or {}
     groups = [g for g in tls13.get("groups", []) if g["supported"]]
-    pq = [g["name"] for g in groups if g["kind"] in ("pq-hybrid", "pq")]
+    pq = [g["name"] for g in groups if g["kind"] in PQ_KINDS]
     hybrids = [g["name"] for g in groups if g["kind"] == "pq-hybrid"]
-    default_pq = tls13.get("selected_pq_first_kind") in ("pq-hybrid", "pq")
+    client, default_group, default_pq = _browser_view(result)
     pq_handshake = tls13.get("pq_handshake") or {}
+    pq_broken = _pq_broken(client, pq_handshake)
+
+    def outcome(value):
+        return [g["name"] for g in groups if g["name"] in pq and (g.get("verified") is value or (
+            pq_handshake.get("verified") is value and g["name"] == pq_handshake.get("group")))]
+
+    working, failing = outcome(True), outcome(False)
+    h3, uneven = result.get("http3") or {}, _uneven_addresses(result)
+    hello = client["large_hello"] if client else None
     suites13, suites12 = tls13.get("ciphers", []), tls12.get("ciphers", [])
     suites = suites13 + suites12
     out = [
         _feature("pq_kex", "Post-quantum key exchange (ML-KEM)",
-                 NO if not pq else PARTIAL if pq_handshake.get("verified") is False else YES,
-                 "No ML-KEM group accepted." if not pq else ", ".join(pq) + (
-                     ". Verified by a completed handshake with %s." % pq_handshake.get("group")
-                     if pq_handshake.get("verified") is True
-                     else ". The handshake with %s failed." % pq_handshake.get("group")
-                     if pq_handshake.get("verified") is False else "")),
+                 NO if not pq else PARTIAL if failing else YES,
+                 "No ML-KEM group accepted." if not pq else ", ".join(pq)
+                 + (". Verified by a completed handshake with %s." % ", ".join(working) if working else "")
+                 + (". The handshake with %s failed." % ", ".join(failing) if failing else "")),
         _feature("hybrid", "Hybrid key exchange", YES if hybrids else NO,
                  ", ".join(hybrids) if hybrids else ("Only pure ML-KEM is offered." if pq else "Not available.")),
         _feature("pq_default", "Post-quantum by default",
-                 YES if default_pq and tls13.get("pq_enforced") else PARTIAL if default_pq else NO,
-                 ("Chosen even when the client ranks classical groups first." if tls13.get("pq_enforced")
+                 NO if not default_pq else YES if tls13.get("pq_enforced") and not uneven and not pq_broken else PARTIAL,
+                 ("Chosen, but the key exchange does not complete." if pq_broken
+                  else "Not on every address: %s does not offer it." % ", ".join(a["address"] for a in uneven) if uneven
+                  else "Chosen even when the client ranks classical groups first." if tls13.get("pq_enforced")
                   else "Chosen when the client lists it first, as browsers do.") if default_pq
-                 else ("Supported, but the server chose %s." % tls13.get("selected_pq_first") if pq
-                       else "Not available.")),
+                 else "Not available." if not pq
+                 else "Supported, but current browsers cannot connect." if client and client.get("error")
+                 else "Supported, but current browsers get %s." % (default_group or (client or {}).get("version"))),
+        _feature("large_hello", "Accepts post-quantum sized requests",
+                 {"ok": YES, "split": PARTIAL, "size": NO}.get(hello, UNKNOWN),
+                 {"ok": "A browser-sized ClientHello sent in two pieces was read correctly.",
+                  "split": "Only when the request arrives in one piece.",
+                  "size": "A ClientHello with an ML-KEM key share is dropped."}.get(hello, "Not tested.")),
+    ]
+    if (result.get("http") or {}).get("http3"):
+        out.append(_feature("http3_pq", "Post-quantum over HTTP/3",
+                            UNKNOWN if not h3.get("group") else YES if h3["kind"] in PQ_KINDS else NO,
+                            "The QUIC endpoint picks %s." % h3["group"] if h3.get("group")
+                            else "Advertised, but not checked%s." % (" (%s)" % h3["error"] if h3.get("error") else "")))
+    out += [
         _feature("tls13", "TLS 1.3", YES if protocols.get("TLS 1.3") else NO,
                  "Enabled." if protocols.get("TLS 1.3") else "Not enabled; ML-KEM cannot be negotiated."),
     ]
     no_fs = [c["name"] for c in suites12 if not c["forward_secrecy"]]
     has_fs = bool(suites13) or any(c["forward_secrecy"] for c in suites12)
     out.append(_feature("forward_secrecy", "Forward secrecy",
-                        (PARTIAL if no_fs else YES) if has_fs else NO,
-                        "%d cipher suite(s) without it are still accepted." % len(no_fs) if no_fs and has_fs
-                        else "Every accepted cipher suite provides it." if has_fs else "Not available."))
+                        NO if not has_fs else PARTIAL if no_fs or result.get("key_reuse") else YES,
+                        "Not available." if not has_fs
+                        else "Weakened: the server uses the same key for more than one connection."
+                        if result.get("key_reuse")
+                        else "%d cipher suite(s) without it are still accepted." % len(no_fs) if no_fs
+                        else "Every accepted cipher suite provides it."))
     auth = assessment["authentication"]
     chain = [c for c in (result.get("certificate") or {}).get("chain", []) if "error" not in c]
     leaf = chain[0] if chain else None
@@ -570,19 +751,21 @@ def tls_features(result, assessment):
     out.append(_feature("hash384", "SHA-384 handshake hashing", YES if sha384 else NO,
                         "Available (%s)." % sha384[0] if sha384 else "Only SHA-256 based suites."))
     best = max([0] + [_mlkem_level(g) for g in pq])
-    chosen = _mlkem_level(tls13.get("selected_pq_first")) if default_pq else 0
+    chosen = _mlkem_level(default_group) if default_pq else 0
+    # CNSA 2.0 clients are not browsers: they offer ML-KEM-1024, so ask what a client offering every group gets.
+    top = _mlkem_level(tls13.get("selected_pq_first")) if tls13.get("selected_pq_first_kind") in PQ_KINDS else 0
     out.append(_feature("mlkem_level", "ML-KEM security level",
                         NO if not best else PARTIAL if 512 in (best, chosen) else YES,
                         "No ML-KEM group accepted." if not best
                         else "Strongest offered: ML-KEM-%d (NIST category %d).%s" % (
-                            best, CATEGORY[best], " Modern clients get %s (category %d)."
-                            % (tls13.get("selected_pq_first"), CATEGORY[chosen]) if default_pq else "")))
+                            best, CATEGORY[best], " Chosen for modern clients: %s (category %d)."
+                            % (default_group, CATEGORY[chosen]) if default_pq else "")))
     aes256sha384 = any(c["name"] == "TLS_AES_256_GCM_SHA384" for c in suites13)
     out.append(_feature("cnsa2", "CNSA 2.0 key exchange (ML-KEM-1024)",
-                        NO if best != 1024 else YES if chosen == 1024 and aes256sha384 else PARTIAL,
+                        NO if best != 1024 else YES if top == 1024 and aes256sha384 else PARTIAL,
                         "No ML-KEM-1024 group accepted." if best != 1024
-                        else "ML-KEM-1024 is accepted, but modern clients get %s." % tls13.get("selected_pq_first")
-                        if chosen != 1024
+                        else "ML-KEM-1024 is accepted, but a client that offers every group gets %s."
+                        % tls13.get("selected_pq_first") if top != 1024
                         else "ML-KEM-1024 is preferred, with AES-256 and SHA-384. Certificates are not part of this line."
                         if aes256sha384 else "ML-KEM-1024 is preferred, but TLS_AES_256_GCM_SHA384 is not accepted."))
     return out
@@ -591,14 +774,20 @@ def tls_features(result, assessment):
 def ssh_features(result, assessment):
     ssh = result["ssh"]
     kex = ssh.get("kex", [])
-    pq = [k["name"] for k in kex if k["kind"] in ("pq-hybrid", "pq")]
+    pq = [k["name"] for k in kex if k["kind"] in PQ_KINDS]
     mlkem = [k["name"] for k in kex if "mlkem" in k["name"]]
+    handshake = ssh.get("pq_handshake") or {}
     pq_keys = [k["name"] for k in ssh.get("host_keys", []) if k["kind"] == "pq"]
     ciphers = ssh.get("ciphers", [])
     strong = [c for c in ciphers if c["key_bits"] >= 256]
     return [
-        _feature("ssh_pq_kex", "Post-quantum hybrid key exchange", YES if pq else NO,
-                 ", ".join(pq) if pq else "Only classical methods are offered."),
+        _feature("ssh_pq_kex", "Post-quantum hybrid key exchange",
+                 NO if not pq else PARTIAL if handshake.get("verified") is False else YES,
+                 "Only classical methods are offered." if not pq else ", ".join(pq) + (
+                     ". Verified by a completed handshake with %s." % handshake["method"]
+                     if handshake.get("verified") is True
+                     else ". The handshake with %s failed." % handshake["method"]
+                     if handshake.get("verified") is False else "")),
         _feature("ssh_mlkem", "ML-KEM hybrid (FIPS 203)", YES if mlkem else NO,
                  ", ".join(mlkem) if mlkem else ("Only the earlier NTRU Prime hybrid." if pq else "Not available.")),
         _feature("ssh_pq_hostkey", "Post-quantum host key", YES if pq_keys else NO,

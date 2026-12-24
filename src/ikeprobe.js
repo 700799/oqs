@@ -16,13 +16,13 @@ const ENCR = 1, PRF = 2, INTEG = 3, KE = 4, ADDKE1 = 6;
 const ENCR_NAMES = { 3: '3DES', 12: 'AES-CBC', 13: 'AES-CTR', 14: 'AES-CCM-8', 16: 'AES-CCM-16', 18: 'AES-GCM-8', 19: 'AES-GCM-12', 20: 'AES-GCM-16', 23: 'CAMELLIA-CBC', 28: 'CHACHA20-POLY1305' };
 const PRF_NAMES = { 1: 'HMAC-MD5', 2: 'HMAC-SHA1', 4: 'AES128-XCBC', 5: 'HMAC-SHA2-256', 6: 'HMAC-SHA2-384', 7: 'HMAC-SHA2-512' };
 const INTEG_NAMES = { 1: 'HMAC-MD5-96', 2: 'HMAC-SHA1-96', 5: 'AES-XCBC-96', 12: 'HMAC-SHA2-256-128', 13: 'HMAC-SHA2-384-192', 14: 'HMAC-SHA2-512-256' };
-export const KE_NAMES = { 1: 'modp768', 2: 'modp1024', 5: 'modp1536', 14: 'modp2048', 15: 'modp3072', 16: 'modp4096', 17: 'modp6144', 18: 'modp8192', 19: 'ecp256', 20: 'ecp384', 21: 'ecp521', 28: 'brainpoolP256r1', 29: 'brainpoolP384r1', 30: 'brainpoolP512r1', 31: 'curve25519', 32: 'curve448', 35: 'ml-kem-512', 36: 'ml-kem-768', 37: 'ml-kem-1024' };
+export const KE_NAMES = { 1: 'modp768', 2: 'modp1024', 5: 'modp1536', 14: 'modp2048', 15: 'modp3072', 16: 'modp4096', 17: 'modp6144', 18: 'modp8192', 19: 'ecp256', 20: 'ecp384', 21: 'ecp521', 22: 'modp1024s160', 23: 'modp2048s224', 24: 'modp2048s256', 28: 'brainpoolP256r1', 29: 'brainpoolP384r1', 30: 'brainpoolP512r1', 31: 'curve25519', 32: 'curve448', 35: 'ml-kem-512', 36: 'ml-kem-768', 37: 'ml-kem-1024' };
 const NAMES = { [ENCR]: ENCR_NAMES, [PRF]: PRF_NAMES, [INTEG]: INTEG_NAMES, [KE]: KE_NAMES, [ADDKE1]: KE_NAMES };
 const MLKEM = [36, 37, 35];
-const WEAK_GROUPS = [1, 2, 5];
-const MODP_BYTES = { 1: 96, 2: 128, 5: 192, 14: 256, 15: 384, 16: 512 };
+const WEAK_GROUPS = [1, 2, 5, 22, 23, 24];   // RFC 8247 section 2.4: MUST NOT or SHOULD NOT
+const MODP_BYTES = { 1: 96, 2: 128, 5: 192, 14: 256, 15: 384, 16: 512, 22: 128, 23: 256, 24: 256 };
 const CURVES = { 19: 'P-256', 20: 'P-384', 21: 'P-521' };
-export const CLASSICAL_GROUPS = [31, 19, 20, 21, 32, 14, 15, 16, 5, 2];   // strongest / most common first
+export const CLASSICAL_GROUPS = [31, 19, 20, 21, 32, 14, 15, 16, 24, 23, 5, 2, 22, 1];   // strongest / most common first
 
 const N_INVALID_KE = 17, N_COOKIE = 16390, N_FRAGMENTATION = 16430, N_SIG_HASHES = 16431, N_USE_PPK = 16435, N_INTERMEDIATE = 16438;
 const ERROR_NAMES = { 1: 'UNSUPPORTED_CRITICAL_PAYLOAD', 4: 'INVALID_IKE_SPI', 5: 'INVALID_MAJOR_VERSION', 7: 'INVALID_SYNTAX', 14: 'NO_PROPOSAL_CHOSEN', 17: 'INVALID_KE_PAYLOAD', 24: 'AUTHENTICATION_FAILED' };

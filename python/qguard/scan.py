@@ -10,21 +10,25 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-from . import assess, certinfo, ikeprobe, registry, sshprobe, starttls, tls13 as tls13mod
+from . import assess, certinfo, ikeprobe, quicprobe, registry, sshprobe, starttls, tls13 as tls13mod
 from .tlsprobe import build_client_hello, probe
 
 ALL_GROUPS = list(registry.GROUPS)
 PQ_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] in registry.PQ_KINDS]
-CLASSICAL_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] == "classical"]
 TLS13_SUITES = list(registry.TLS13_CIPHERS)
 LEGACY_SUITES = list(registry.LEGACY_CIPHERS)
 LEGACY_VERSIONS = [0x0300, 0x0301, 0x0302, 0x0303]
+# Alerts that mean "understood, and no": repeating the hello cannot change them.
+REFUSALS = ("handshake_failure", "protocol_version", "insufficient_security", "missing_extension",
+            "unrecognized_name", "no_application_protocol")
 
 # Sent with the one HTTP request so a site operator can see what this is.
 USER_AGENT = "qguard/2.0 (TLS configuration check)"
 
 _TARGET_RE = re.compile(r"^(?:([a-z][a-z0-9+.-]*)://)?(\[[0-9a-f:]+\]|[^/:?#\s]+)(?::(\d{1,5}))?(?:[/?#].*)?$", re.I)
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$", re.I)
+
+_FAILURES = (OSError, EOFError, ValueError, struct.error, IndexError, starttls.StartTLSError)
 
 Target = namedtuple("Target", "proto host port")
 
@@ -146,6 +150,10 @@ def _why(res):
     return "alert: %s" % res.alert if res.status == "alert" else (res.error or "no answer")
 
 
+def _text(exc):
+    return "timeout" if isinstance(exc, socket.timeout) else str(exc) or type(exc).__name__
+
+
 class Scanner:
     def __init__(self, host, port=None, timeout=8.0, workers=4, allow_private=False, proto="tls"):
         self.proto = proto
@@ -156,6 +164,7 @@ class Scanner:
         self.allow_private = allow_private
         self.address = None
         self.banner = None
+        self.public_keys = []     # every ephemeral Diffie-Hellman value the server sent, to spot reuse
 
     def _prelude(self, sock):
         """STARTTLS-style upgrade before the TLS bytes, when the protocol needs one."""
@@ -163,15 +172,24 @@ class Scanner:
             self.banner = starttls.upgrade(sock, self.proto) or self.banner
 
     # -- low level ---------------------------------------------------------
+    def _send(self, hello, full=False):
+        """Send one hello. A lost connection is tried once more: some servers say "no"
+        that way, but one dropped packet must not hide a feature that is there."""
+        for _ in range(2):
+            res = probe(self.address, self.port, self.host, hello, self.timeout, full_flight=full,
+                        retries=0, prelude=self._prelude)
+            if res.kex_public:
+                self.public_keys.append(res.kex_public)
+            if res.status != "error":
+                break
+        return res
+
     def _probe13(self, groups, suites=None):
-        hello = build_client_hello(self.host, 0x0303, suites or TLS13_SUITES, groups=groups, tls13=True)
-        return probe(self.address, self.port, self.host, hello, self.timeout, prelude=self._prelude)
+        return self._send(build_client_hello(self.host, 0x0303, suites or TLS13_SUITES, groups=groups, tls13=True))
 
     def _probe_legacy(self, version, suites, groups=None, full=False):
-        hello = build_client_hello(self.host, version, suites, groups=groups or CLASSICAL_GROUPS[:5],
-                                   extensions=version != 0x0300)
-        return probe(self.address, self.port, self.host, hello, self.timeout, full_flight=full,
-                     prelude=self._prelude)
+        return self._send(build_client_hello(self.host, version, suites, groups=groups or registry.TLS12_CURVES,
+                                             extensions=version != 0x0300), full)
 
     # -- probes ------------------------------------------------------------
     def protocols(self):
@@ -187,19 +205,22 @@ class Scanner:
         out.append({"id": "TLS 1.3", "supported": ok, "detail": "" if ok else _why(res)})
         return out, raw
 
-    def tls13(self):
+    def tls13(self, known=None):
+        """`known` is a group the modern client got: it counts even if a lost connection hides it here."""
         with ThreadPoolExecutor(self.workers) as pool:
             replies = list(pool.map(lambda g: self._probe13([g]), ALL_GROUPS))
         groups, supported = [], []
         for code, res in zip(ALL_GROUPS, replies):
             name, kind, note = registry.GROUPS[code]
-            ok = res.ok and res.version == 0x0304 and res.group == code
+            ok = name == known or (res.ok and res.version == 0x0304 and res.group == code)
             if ok:
                 supported.append(code)
-            groups.append({"id": "0x%04X" % code, "name": name, "kind": kind, "note": note, "supported": ok})
+            groups.append({"id": "0x%04X" % code, "name": name, "kind": kind, "note": note, "supported": ok,
+                           "verified": None})
 
-        # Which group wins? Ask twice: post-quantum first (what browsers send),
-        # then classical first (does the server enforce its own preference?).
+        # Which group wins when a client offers everything? Ask twice: post-quantum first,
+        # then classical first (does the server enforce its own preference?). Browsers offer
+        # less, see modern_client().
         sup_pq = [g for g in supported if g in PQ_GROUPS]
         sup_other = [g for g in supported if g not in PQ_GROUPS]
         info = {"groups": groups, "selected_pq_first": None, "selected_pq_first_kind": None,
@@ -232,7 +253,8 @@ class Scanner:
     def legacy(self, version):
         """Enumerate cipher suites and curves at the highest pre-1.3 version."""
         info = {"version": registry.VERSIONS[version], "ciphers": [], "curves": [],
-                "default_curve": None, "dh_bits": None, "kex_signature": None}
+                "default_curve": None, "dh_bits": None, "kex_signature": None,
+                "downgrade_marker": None}
         certs = []
         remaining = list(LEGACY_SUITES)
         while remaining:
@@ -243,6 +265,8 @@ class Scanner:
             info["ciphers"].append(desc)
             remaining.remove(res.cipher)
             certs = certs or res.certs
+            if version == 0x0303:
+                info["downgrade_marker"] = bool(info["downgrade_marker"] or res.marker)
             if res.kex_curve is not None and info["default_curve"] is None:
                 info["default_curve"] = registry.group_name(res.kex_curve)
             if res.dh_bits and (info["dh_bits"] is None or res.dh_bits < info["dh_bits"]):
@@ -252,7 +276,8 @@ class Scanner:
 
         ecdhe = [int(c["id"], 16) for c in info["ciphers"] if c["kex"] == "ECDHE"]
         # Offer every curve, note the one the server uses, strike it, repeat.
-        curves, found = list(registry.TLS12_CURVES), []
+        found = [g for g in registry.TLS12_CURVES if ecdhe and registry.group_name(g) == info["default_curve"]]
+        curves = [g for g in registry.TLS12_CURVES if g not in found]
         while ecdhe and curves:
             res = self._probe_legacy(version, ecdhe, groups=curves, full=True)
             if not (res.ok and res.kex_curve in curves):
@@ -262,20 +287,132 @@ class Scanner:
         info["curves"] = [registry.group_name(g) for g in registry.TLS12_CURVES if g in found]
         return info, certs
 
-    def pq_handshake(self, info):
-        """Complete a real handshake with the server's post-quantum group, which
-        proves the lattice key exchange works and is not merely advertised.
-        Returns ({"group", "verified", "error"} or None, certificates)."""
-        able = [g for g in info["groups"] if g["supported"] and int(g["id"], 16) in tls13mod.SUPPORTED]
-        if not able:
-            return None, []
-        target = next((g for g in able if g["name"] == info["selected_pq_first"]), able[0])
-        try:
-            got = tls13mod.handshake(self.address, self.port, self.host, int(target["id"], 16),
-                                     self.timeout, prelude=self._prelude)
-            return {"group": target["name"], "verified": True, "error": None}, got["certs"]
-        except (OSError, ValueError, starttls.StartTLSError) as exc:
-            return {"group": target["name"], "verified": False, "error": str(exc) or type(exc).__name__}, []
+    def _exchange(self, **options):
+        """One real TLS 1.3 key exchange, far enough to decrypt the server's flight."""
+        # A silent server is tried several times, so do not wait the full time on each.
+        got = tls13mod.handshake(self.address, self.port, self.host, timeout=min(self.timeout, 5.0),
+                                 prelude=self._prelude, **options)
+        if got["server_public"]:
+            self.public_keys.append(got["server_public"])
+        return got
+
+    def modern_client(self):
+        """What does a current browser get? Send the ClientHello a browser sends, with
+        real ML-KEM and X25519 key shares. It is larger than one packet, so it goes out
+        in two pieces; servers that read only once, or drop large hellos, fail on that
+        with every current browser. A fault is reported only after four failures and a
+        success of the easier variant, so that a lossy connection is not mistaken for a
+        broken server. Returns (facts, completed exchange or None)."""
+        if not tls13mod.SUPPORTED:
+            return None, None
+        last = []
+
+        def attempt(**options):
+            for _ in range(2):
+                try:
+                    return self._exchange(modern=True, **options), None
+                except _FAILURES as exc:
+                    last[:] = [exc]
+                    if getattr(exc, "group", None) is not None or getattr(exc, "alert", None) in REFUSALS:
+                        return None, exc                  # it answered, so the hello arrived
+            return None
+
+        def facts(outcome, large_hello):
+            got, exc = outcome or (None, last[0])
+            code = got["group_code"] if got else getattr(exc, "group", None)
+            return {"version": got["version"].replace("TLSv", "TLS ") if got else None if code is None else "TLS 1.3",
+                    "group": None if code is None else registry.group_name(code),
+                    "kind": None if code is None else registry.group_kind(code),
+                    "large_hello": large_hello, "error": None if got else _text(exc)}, got
+
+        whole = attempt(split=True)
+        if whole:
+            return facts(whole, "ok")
+        joined = attempt()
+        if joined:
+            again = attempt(split=True)
+            return facts(again, "ok") if again else facts(joined, "split")
+        small = attempt(small=True)
+        return facts(small, "size" if small else None)
+
+    def verify_group(self, code, failures=0):
+        """Complete an ML-KEM key exchange with one group. Only a repeated failure counts;
+        `failures` is how many the modern client already had with it.
+        Returns (exchange or None, error or None)."""
+        error = None
+        for attempt in range(failures, 3):
+            try:
+                return self._exchange(groups=[code]), None
+            except _FAILURES as exc:
+                error = _text(exc)
+                if attempt > 0 and isinstance(exc, tls13mod.HandshakeError):
+                    break                                 # the server answered, twice: that is final
+        return None, error
+
+    def pq_handshakes(self, info, modern, completed):
+        """Complete real handshakes with every post-quantum group the server accepts, which
+        proves the lattice key exchange works and is not merely advertised. If none succeeds, a
+        classical handshake shows whether ML-KEM is to blame. Any of them decrypts the certificate
+        chain, which TLS 1.3 sends encrypted. Returns (pq_handshake or None, exchange or None)."""
+        modern = modern or {}
+        supported = [g for g in info["groups"] if g["supported"]]
+        able = [g for g in supported if int(g["id"], 16) in tls13mod.SUPPORTED]
+        main = next((g for name in (modern.get("group"), info["selected_pq_first"]) for g in able if g["name"] == name),
+                    able[0] if able else None)
+        errors = {}
+
+        def verify(group):
+            if completed and completed["certs"] and completed["group"] == group["name"]:
+                group["verified"] = True
+                return completed
+            failures = 2 if modern.get("large_hello") == "size" else int(
+                bool(modern.get("error")) and modern.get("group") == group["name"])
+            got, errors[group["name"]] = self.verify_group(int(group["id"], 16), failures)
+            group["verified"] = got is not None
+            return got
+
+        done = (verify(main) if main else None) or (completed if completed and completed["certs"] else None)
+        if not done:
+            classical = [int(g["id"], 16) for g in supported if int(g["id"], 16) in tls13mod.CLASSICAL]
+            try:
+                done = self._exchange(groups=classical or [0x001D, 0x0017])
+            except _FAILURES:
+                # No handshake worked at all, so the failure says nothing about ML-KEM in particular.
+                for group in able:
+                    group["verified"] = None
+        if done:
+            for group in able:
+                if group is not main:
+                    verify(group)
+        return main and {"group": main["name"], "verified": main["verified"], "error": errors.get(main["name"])}, done
+
+    def other_addresses(self, addrs):
+        """A name can resolve to several machines, set up differently (IPv4 and IPv6 are
+        often served by different software). Ask each of the others which group it gives a
+        current browser. None when there is only one address."""
+        out = []
+        hello = build_client_hello(self.host, 0x0303, TLS13_SUITES, groups=tls13mod.MODERN_GROUPS, tls13=True)
+        for address in [a for a in addrs if a != self.address][:3]:
+            res = probe(address, self.port, self.host, hello, min(self.timeout, 5.0), prelude=self._prelude)
+            group = res.group if res.ok and res.version == 0x0304 else None
+            out.append({"address": address, "answered": res.ok or res.status == "alert",
+                        "group": None if group is None else registry.group_name(group),
+                        "kind": None if group is None else registry.group_kind(group),
+                        "error": _why(res) if group is None else None})
+        return out or None
+
+    def http3(self, http):
+        """The same question over QUIC, when the site sends browsers there."""
+        offer = re.search(r'(?:^|[\s,])h3="([^":]*):(\d+)"', (http or {}).get("alt_svc") or "")
+        if not offer:
+            return None
+        name, port = offer.group(1).lower(), int(offer.group(2))
+        # Only this host, and only ports a TLS scan may use: the header is the server's to choose.
+        if name not in ("", self.host) or not (port == self.port or port_allowed("tls", port)):
+            return None
+        group, error = quicprobe.probe(self.address, port, self.host, tls13mod.MODERN_GROUPS, min(self.timeout, 2.0))
+        return {"port": port, "group": None if group is None else registry.group_name(group),
+                "kind": None if group is None else registry.group_kind(group), "error": error}
 
     def _wrap(self, context, alpn):
         context.set_alpn_protocols(alpn)
@@ -293,16 +430,26 @@ class Scanner:
         conn = {"library": ssl.OPENSSL_VERSION}
         cert = {"chain": [], "trusted": None, "trust_error": None}
         ders = []
-        try:
-            with self._wrap(ssl.create_default_context(), ["h2", "http/1.1"]) as tls:
-                cert["trusted"] = True
-                ders = self._chain(tls)
-                self._describe_conn(tls, conn)
-        except ssl.SSLCertVerificationError as exc:
-            cert["trusted"] = False
-            cert["trust_error"] = exc.verify_message or str(exc)
-        except (OSError, ssl.SSLError, starttls.StartTLSError) as exc:
-            conn["error"] = str(exc)
+        # A lost connection must not hide a bad certificate, so try again; the last attempt offers only
+        # P-256, for servers that fail on the ML-KEM key share newer OpenSSL versions send.
+        for curve in (None, None, "prime256v1"):
+            context = ssl.create_default_context()
+            if curve:
+                context.set_ecdh_curve(curve)
+            try:
+                with self._wrap(context, ["h2", "http/1.1"]) as tls:
+                    cert["trusted"] = True
+                    ders = self._chain(tls)
+                    self._describe_conn(tls, conn)
+                    conn.pop("error", None)
+                    break
+            except ssl.SSLCertVerificationError as exc:
+                cert["trusted"] = False
+                cert["trust_error"] = exc.verify_message or str(exc)
+                conn.pop("error", None)
+                break
+            except (OSError, ssl.SSLError, starttls.StartTLSError) as exc:
+                conn["error"] = str(exc)
         if not ders:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
@@ -346,18 +493,21 @@ class Scanner:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        try:
-            with self._wrap(ctx, ["http/1.1"]) as tls:
-                tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
-                             "Accept: */*\r\nConnection: close\r\n\r\n" % (self.host, USER_AGENT)).encode())
+        data = b""
+        for _ in range(2):                # the HTTP/3 comparison hangs on this, so a lost connection gets a second try
+            try:
+                with self._wrap(ctx, ["http/1.1"]) as tls:
+                    tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                                 "Accept: */*\r\nConnection: close\r\n\r\n" % (self.host, USER_AGENT)).encode())
+                    data = b""
+                    while b"\r\n\r\n" not in data and len(data) < 65536:
+                        chunk = tls.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                break
+            except (OSError, ssl.SSLError):
                 data = b""
-                while b"\r\n\r\n" not in data and len(data) < 65536:
-                    chunk = tls.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-        except (OSError, ssl.SSLError):
-            return None
         lines = data.split(b"\r\n\r\n")[0].decode("latin-1").split("\r\n")
         if not lines or not lines[0].startswith("HTTP/"):
             return None
@@ -420,7 +570,12 @@ class Scanner:
             return result
         result["status"] = "ok"
 
-        result["tls13"] = self.tls13() if raw[0x0304] else None
+        client, completed = self.modern_client()
+        result["modern_client"] = client
+        if client and client["version"] == "TLS 1.3" and not raw[0x0304]:
+            raw[0x0304] = True
+            result["protocols"][-1].update(supported=True, detail="")
+        result["tls13"] = self.tls13(client and client["group"]) if raw[0x0304] else None
         certs = []
         legacy_versions = [v for v in reversed(LEGACY_VERSIONS) if raw[v]]
         if legacy_versions:
@@ -430,19 +585,28 @@ class Scanner:
 
         conn, cert, ders = self.full_handshake()
         if result["tls13"]:
-            pq, pq_certs = self.pq_handshake(result["tls13"])
-            if pq and pq["verified"]:
-                conn["group"] = pq["group"]
-                ders = ders or pq_certs
-            elif pq and conn.get("error"):
-                # Neither handshake worked, so the failure says nothing about ML-KEM in particular.
-                pq["verified"] = None
+            pq, got = self.pq_handshakes(result["tls13"], client, completed)
             result["tls13"]["pq_handshake"] = pq
+            if got:
+                conn["group"], conn["signature"] = got["group"], got["signature"]
+                if not ders:                 # the local OpenSSL could not read it (an SLH-DSA certificate, for example)
+                    ders = got["certs"]
+                    conn.update({k: got[k] for k in ("version", "cipher", "alpn")})
+                    conn.pop("error", None)
         cert["chain"] = certinfo.describe_chain(ders or certs)
+        if cert["trusted"] is None and cert["chain"] and "error" not in cert["chain"][0]:
+            # OpenSSL never got far enough to judge the certificate; the plain facts still count.
+            cert["trust_error"] = certinfo.problem(cert["chain"][0], self.host)
+            cert["trusted"] = False if cert["trust_error"] else None
         cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
         result["connection"] = conn
         result["certificate"] = cert
         result["http"] = self.http() if self.proto == "tls" else None
+        result["http3"] = self.http3(result["http"])
+        result["other_addresses"] = self.other_addresses(addrs)
+        # Two connections with the same "ephemeral" key: it was not thrown away after the first.
+        result["key_reuse"] = (None if len(self.public_keys) < 2
+                               else len(set(self.public_keys)) < len(self.public_keys))
         result["banner"] = self.banner
         result["assessment"] = assess.assess(result)
         result["duration_s"] = round(time.time() - started, 1)
