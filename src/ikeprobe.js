@@ -66,10 +66,10 @@ export function proposals(groups, addke = [], aead = AEAD, cbc = CBC) {
 }
 const notify = (type, data = new Uint8Array(0)) => [P_NOTIFY, concat(Uint8Array.of(0, 0), u16(type), data)];
 
-export function buildSaInit(spi, props, keGroup, keData, cookie = null) {
+export function buildSaInit(spi, nonce, props, keGroup, keData, cookie = null) {
   const sa = concat(...props.map((p, n) => buildProposal(n + 1, p, n === props.length - 1)));
   const chain = [...(cookie ? [notify(N_COOKIE, cookie)] : []),
-    [P_SA, sa], [P_KE, concat(u16(keGroup), u16(0), keData)], [P_NONCE, random(32)],
+    [P_SA, sa], [P_KE, concat(u16(keGroup), u16(0), keData)], [P_NONCE, nonce],
     notify(N_FRAGMENTATION), notify(N_INTERMEDIATE), notify(N_USE_PPK)];
   const body = concat(...chain.map(([, data], i) => concat(Uint8Array.of(chain[i + 1]?.[0] ?? 0, 0), u16(4 + data.length), data)));
   return concat(spi, new Uint8Array(8), Uint8Array.of(chain[0][0], 0x20, 34, 0x08), u32(0), u32(28 + body.length), body);
@@ -121,14 +121,17 @@ class Prober {
     Object.assign(this, { net, address, port, timeoutMs, packets: 0 });
     this.marker = port === 4500 ? new Uint8Array(4) : new Uint8Array(0);   // non-ESP marker on the NAT-T port
   }
-  /** One IKE_SA_INIT round trip; follows COOKIE and (optionally) INVALID_KE_PAYLOAD once each. */
+  /** One IKE_SA_INIT round trip; follows COOKIE and (optionally) one INVALID_KE_PAYLOAD. */
   async exchange(props, keGroup, follow = true) {
     let keData = await keyShare(keGroup), cookie = null, reply = null;
-    for (let round = 0; round < 3; round++) {
-      const spi = random(8);
-      reply = await this.send(buildSaInit(spi, props, keGroup, keData, cookie), spi);
+    // A busy gateway asks for its cookie back before it does any work. That only counts when the
+    // request is otherwise unchanged (RFC 7296 section 2.6), so keep the SPI and the nonce.
+    const spi = random(8), nonce = random(32);
+    for (let round = 0; round < 4; round++) {
+      reply = await this.send(buildSaInit(spi, nonce, props, keGroup, keData, cookie), spi);
       if (!reply || reply.major !== 2) return reply;
-      if (reply.notifies[N_COOKIE] && !cookie) { cookie = reply.notifies[N_COOKIE]; continue; }
+      const asked = reply.notifies[N_COOKIE];
+      if (asked && !(cookie && equal(asked, cookie))) { cookie = asked; continue; }
       const wanted = reply.notifies[N_INVALID_KE];
       if (follow && wanted?.length >= 2) {
         const group = (wanted[0] << 8) | wanted[1];
@@ -203,6 +206,9 @@ export async function probe(net, address, port = 500, timeoutMs = 3000) {
   if (supported.length || main.hasSa) {
     const groups = supported.length ? supported : [chosen];
     for (const kem of MLKEM) {
+      // Every complete reply leaves a half-open connection behind, and strongSwan ignores an
+      // address that has five, so do not ask for what the first exchange has already shown.
+      if (main.transforms[ADDKE1]?.[0] === kem) { info.mlkem.push({ id: kem, name: KE_NAMES[kem], supported: true }); continue; }
       const reply = await prober.exchange(proposals(groups, [kem]), chosen);
       info.mlkem.push({ id: kem, name: KE_NAMES[kem], supported: reply?.major === 2 && reply.transforms[ADDKE1]?.[0] === kem });
     }

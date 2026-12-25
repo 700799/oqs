@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from . import sshratings
 from .tls13 import Classical, mlkem
 
 # OpenSSH 10 client preference order: the first entry the server also lists wins.
@@ -37,8 +38,9 @@ KEX_NOTES = {
     "mlkem1024nistp384-sha384": "P-384 + ML-KEM-1024",
     "sntrup761x25519-sha512": "X25519 + Streamlined NTRU Prime; OpenSSH 9.0-9.9 default",
     "sntrup761x25519-sha512@openssh.com": "X25519 + Streamlined NTRU Prime (older name)",
+    "sntrup4591761x25519-sha512@tinyssh.org": "X25519 + an early NTRU Prime version, since withdrawn",
 }
-_PSEUDO = ("ext-info-s", "ext-info-c", "kex-strict-s-v00@openssh.com", "kex-strict-c-v00@openssh.com")
+_STRICT_KEX = ("kex-strict-s-v00@openssh.com", "kex-strict-s")
 _PQ_TOKENS = ("mlkem", "sntrup", "kyber", "frodo", "ntruprime", "bike", "hqc")
 _PQ_SIG_TOKENS = ("mldsa", "ml-dsa", "dilithium", "falcon", "sphincs", "slh-dsa", "slhdsa", "mayo")
 
@@ -51,11 +53,22 @@ def classify_kex(name):
     return "classical"
 
 
+def _rating(kind, name):
+    """ssh-audit's rating as a word or two, or "". Vendors append @domain; Kerberos methods (gss-...) a hash."""
+    table = sshratings.WEAK[kind]
+    for candidate in (name, name.lower(), name.lower().partition("@")[0], name.rpartition("-")[0] + "-*"):
+        if candidate in table:
+            return table[candidate]
+    return ""
+
+
 def kex_weak(name):
     low = name.lower()
-    if low.endswith("-sha1") or low in ("diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1"):
-        return "SHA-1" + (" and 1024-bit DH" if "group1-" in low else "")
-    return ""
+    if low.endswith("-sha1"):
+        fallback = "SHA-1" + (" and 1024-bit DH" if "group1-" in low else "")
+    else:
+        fallback = "small curve" if low.endswith(("nistp192", "nistp224")) else ""
+    return _rating("kex", name) or fallback
 
 
 def classify_hostkey(name):
@@ -63,38 +76,24 @@ def classify_hostkey(name):
 
 
 def hostkey_weak(name):
-    low = name.lower()
-    if low == "ssh-dss":
-        return "DSA"
-    if low == "ssh-rsa":
-        return "RSA with SHA-1"
-    return ""
+    return _rating("key", name)
 
 
 def cipher_info(name):
     low = name.lower()
-    bits = 256 if ("256" in low or "chacha20" in low) else 192 if "192" in low else 128 if "128" in low else 0
-    weak = ""
-    if low == "none":
-        weak = "no encryption"
-    elif "arcfour" in low or "rc4" in low:
-        weak, bits = "RC4", bits or 128
+    if "arcfour" in low or "rc4" in low:
+        weak = "RC4"
     elif "3des" in low:
-        weak, bits = "3DES", 112
-    elif low.startswith(("blowfish", "cast128", "des-")):
-        weak, bits = "legacy cipher", bits or 64
-    elif low.endswith("-cbc") or low == "rijndael-cbc@lysator.liu.se":
-        weak = "CBC mode"
+        weak = "3DES"
+    else:
+        weak = _rating("enc", name) or ("CBC mode" if low.partition("@")[0].endswith("-cbc") else "")
+    bits = 256 if ("256" in low or "chacha20" in low) else 192 if "192" in low else 128 if "128" in low else 0
+    bits = {"3DES": 112, "DES": 56}.get(weak) or bits or (128 if weak in ("RC4", "Blowfish", "IDEA") else 0)
     return {"name": name, "key_bits": bits, "quantum_bits": bits // 2, "weak": weak}
 
 
 def mac_weak(name):
-    low = name.lower()
-    if "md5" in low:
-        return "MD5"
-    if low == "none":
-        return "no integrity"
-    return ""
+    return _rating("mac", name) or ("MD5" if "md5" in name.lower() else "")
 
 
 def _recv_exact(sock, n):
@@ -289,8 +288,8 @@ def probe(address, port, timeout=8.0):
     def both(a, b):
         return a + [x for x in b if x not in a]
 
-    kex_names = [k for k in lists["kex"] if k not in _PSEUDO]
-    info["strict_kex"] = "kex-strict-s-v00@openssh.com" in lists["kex"]
+    kex_names = [k for k in lists["kex"] if k not in sshratings.PSEUDO]
+    info["strict_kex"] = any(k in lists["kex"] for k in _STRICT_KEX)
     info["kex"] = [{"name": k, "kind": classify_kex(k), "note": KEX_NOTES.get(k, ""), "weak": kex_weak(k)}
                    for k in kex_names]
     info["host_keys"] = [{"name": k, "kind": classify_hostkey(k), "weak": hostkey_weak(k)} for k in lists["host_keys"]]

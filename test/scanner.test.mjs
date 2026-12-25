@@ -11,13 +11,14 @@ import tls from 'node:tls';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 
+import { cbom } from '../public/cbom.js';
 import * as node from '../src/net-node.js';
 import * as captcha from '../src/captcha.js';
 import * as registry from '../src/registry.js';
 import * as webapi from '../src/webapi.js';
 import * as x509 from '../src/x509.js';
 import { Reader, hex } from '../src/bytes.js';
-import { assess } from '../src/assess.js';
+import { assess, assessIke, assessSsh } from '../src/assess.js';
 import { buildClientHello, parseServerHello, newResult, HRR_RANDOM } from '../src/tlsprobe.js';
 import * as mlkem from '../src/mlkem.js';
 import * as sha3 from '../src/sha3.js';
@@ -101,6 +102,7 @@ describe('parsing', () => {
     assert.deepEqual(registry.describeCipher(0xc010).weak, ['no encryption']);
     assert.deepEqual(registry.describeCipher(0x00a7).weak, ['unauthenticated']);
     assert.equal(registry.describeCipher(0x0006).encryption, 'export-grade');
+    assert.deepEqual([0xc09c, 0x1304, 0xc02f].map((code) => registry.describeCipher(code).encryption), ['AES_128_CCM', 'AES_128_CCM', 'AES_128_GCM']);
   });
 
   it('fingerprints the serving stack', () => {
@@ -175,6 +177,24 @@ describe('ml-kem (FIPS 203)', () => {
       tampered[5] ^= 1;
       assert.notEqual(hex(mlkem.decapsulate(level, pair.privateKey, tampered)), hex(sent.sharedSecret));
       assert.throws(() => mlkem.decapsulate(level, pair.privateKey, sent.ciphertext.subarray(1)), /wrong length/);
+    }
+  });
+
+  it('refuses keys that FIPS 203 calls invalid', () => {
+    // Every coefficient must be below q = 3329. tools/wycheproof.mjs runs Google's full set of such keys.
+    for (const level of [512, 768, 1024]) {
+      const pair = mlkem.keygen(level), last = mlkem.sizes(level).publicKey - 32 - 3;
+      for (const at of [0, 3, 384, last]) {
+        for (const [low, high, valid] of [[3328, 3328, true], [3329, 0, false], [0, 3329, false], [4095, 4095, false]]) {
+          const key = pair.publicKey.slice();
+          key.set([low & 255, low >> 8 | (high & 15) << 4, high >> 4], at);
+          if (valid) mlkem.encapsulate(level, key);
+          else assert.throws(() => mlkem.encapsulate(level, key), /public key is not valid/, `ML-KEM-${level} byte ${at}: ${low}, ${high}`);
+        }
+      }
+      const broken = pair.privateKey.slice();
+      broken[broken.length - 40] ^= 1;                       // the stored hash of the public key
+      assert.throws(() => mlkem.decapsulate(level, broken, new Uint8Array(mlkem.sizes(level).ciphertext)), /private key is not valid/);
     }
   });
 });
@@ -266,6 +286,24 @@ describe('ssh', () => {
     assert.deepEqual([r.assessment.grade, r.assessment.verdict], ['D', 'Not quantum-safe']);
     assert.deepEqual(r.ssh.ciphers.map((c) => c.weak), ['CBC mode', '3DES']);
   });
+  it('recognises weak methods under their Kerberos, numeric and vendor names', async () => {
+    const hash = 'toWM5Slw5Ew8Mqkay+al2g==';
+    for (const [name, weak] of [[`gss-group1-sha1-${hash}`, 'SHA-1 and 1024-bit DH'], [`gss-gex-sha1-${hash}`, 'SHA-1'], ['diffie-hellman-group1-sha256', '1024-bit DH'],
+      ['ecdh-sha2-1.2.840.10045.3.1.1', 'small curve'], ['ecdh-sha2-nistp192', 'small curve'], ['Diffie-Hellman-Group14-SHA1', 'SHA-1'],
+      [`gss-group14-sha256-${hash}`, ''], [`gss-curve25519-sha256-${hash}`, ''], ['ecdh-sha2-nistp256', ''], ['curve25519-sha256', ''], ['constructor', '']]) {
+      const r = await check('SSH-2.0-OpenSSH_8.7', { kex: ['curve25519-sha256', name] });
+      assert.deepEqual([r.ssh.kex.at(-1).weak, r.assessment.grade], [weak, weak ? 'D' : 'C'], name);
+    }
+    const r = await check('SSH-2.0-x', { kex: ['curve25519-sha256'], hostKeys: ['ssh-ed25519', 'ssh-rsa-cert-v01@openssh.com', 'null'],
+      ciphers: ['aes256-ctr', 'idea-cbc', 'des-cbc@ssh.com', 'seed-cbc@ssh.com', 'serpent256-ctr'], macs: ['hmac-sha1', 'hmac-ripemd160', 'md5'] });
+    assert.deepEqual(r.ssh.host_keys.map((k) => k.weak), ['', 'RSA with SHA-1', '']);
+    assert.deepEqual(r.ssh.ciphers.map((c) => [c.weak, c.key_bits]), [['', 256], ['IDEA', 128], ['DES', 56], ['CBC mode', 0], ['', 256]]);
+    assert.deepEqual(r.ssh.macs.map((m) => m.weak), ['', '', 'no integrity']);        // HMAC survives collisions; a bare hash is no MAC
+  });
+  it('does not list extension signals as key exchange methods', async () => {
+    const r = await check('SSH-2.0-dropbear_2025.88', { kex: ['curve25519-sha256', 'kexguess2@matt.ucc.asn.au', 'ext-info-s', 'kex-strict-s'] });
+    assert.deepEqual([r.ssh.kex.map((k) => k.name), r.ssh.strict_kex], [['curve25519-sha256'], true]);
+  });
   it('completes a real ML-KEM key exchange and checks the signature', async () => {
     const kex = ['mlkem768x25519-sha256', 'curve25519-sha256'];
     for (const [algorithm, type, bits] of [['ssh-ed25519', 'ssh-ed25519', 256], ['ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp256', 256], ['rsa-sha2-512', 'ssh-rsa', 2048]]) {
@@ -323,6 +361,14 @@ describe('ikev2', () => {
     assert.deepEqual([r.assessment.grade, r.assessment.key_exchange, r.assessment.default_group], ['A', 'pq', 'curve25519 + ml-kem-768']);
     assert.deepEqual(Object.fromEntries(r.assessment.features.map((f) => [f.id, f.status])),
       { ike_addke: 'yes', ike_intermediate: 'yes', ike_ppk: 'yes', sym256: 'yes' });
+  });
+  it('gives a busy gateway its cookie back and leaves few connections half-open', async () => {
+    const server = await ikeServer({ groups: [31, 14], addke: [35, 36, 37], encr: [20, 3], guarded: true });
+    try {
+      const { ike } = await scan(node, `ike://127.0.0.1:${server.port}`, { ...local, timeoutMs: 1000 });
+      assert.deepEqual([supported(ike.groups), supported(ike.mlkem), ike.accepts_3des], [['curve25519', 'modp2048'], ['ml-kem-768', 'ml-kem-1024', 'ml-kem-512'], true]);
+      assert.deepEqual(server.count, { halfOpen: 4, cookies: 1 });
+    } finally { await server.close(); }
   });
   it('grades classical and weak gateways', async () => {
     let r = await check({ groups: [19, 14] });
@@ -440,6 +486,59 @@ describe('web api', () => {
   });
 });
 
+describe('cyclonedx inventory', () => {
+  // tools/cbom_schema.py checks these documents against the official schema.
+  const certificate = { subject_cn: 'x.example', subject: 'CN=x.example', issuer: 'CN=ca', not_before: '2026-01-01T00:00:00+00:00', not_after: '2027-01-01T00:00:00+00:00',
+    key_type: 'ML-DSA-65', key_bits: null, key_post_quantum: true, signature_algorithm: 'sha256WithRSAEncryption', signature_post_quantum: false, sha256: 'ab'.repeat(32) };
+  const group = (name, kind, supported = true) => ({ name, kind, supported });
+  const tlsResult = { target: 'x.example', status: 'ok', scanned_at: '2026-06-01T00:00:00+00:00', http: { status: 200 }, assessment: { grade: 'A', verdict: 'Quantum-safe key exchange', default_group: 'X25519MLKEM768' },
+    protocols: [{ id: 'TLS 1.1', supported: false }, { id: 'TLS 1.2', supported: true }, { id: 'TLS 1.3', supported: true }],
+    tls13: { groups: [group('X25519MLKEM768', 'pq-hybrid'), group('MLKEM1024', 'pq'), group('X25519Kyber768Draft00', 'pq-draft'), group('x25519', 'classical'), group('secp521r1', 'classical', false)], ciphers: [registry.describeCipher(0x1302)] },
+    tls12: { version: 'TLS 1.2', ciphers: [registry.describeCipher(0xc030), registry.describeCipher(0x000a)], curves: ['x25519'], kex_signature: 'rsa_pss_rsae_sha256' },
+    http3: { group: 'x25519', kind: 'classical' }, certificate: { chain: [certificate, { error: 'x' }] } };
+  const lost = { target: 'lost.example', status: 'error', error: 'timeout' };
+  const make = (...results) => cbom({ generated_at: '2026-06-01T00:00:00+00:00', scanner_version: '1', results });
+  const find = (doc, name) => doc.components.find((c) => c.name === name);
+  const level = (doc, name) => find(doc, name).cryptoProperties.algorithmProperties.nistQuantumSecurityLevel;
+
+  it('lists protocols, algorithms with their NIST level, and certificates', () => {
+    const doc = make(tlsResult, lost);
+    assert.deepEqual([doc.bomFormat, doc.specVersion, doc.services.length], ['CycloneDX', '1.6', 1]);
+    assert.match(doc.serialNumber, /^urn:uuid:[0-9a-f-]{36}$/);
+    assert.deepEqual(['X25519MLKEM768', 'MLKEM1024', 'X25519Kyber768Draft00', 'x25519', 'ML-DSA-65', 'sha256WithRSAEncryption', 'AES-256-GCM', '3DES-CBC'].map((n) => level(doc, n)), [3, 5, undefined, 0, 3, 0, 5, 0]);
+    assert.equal(find(doc, 'secp521r1'), undefined, 'refused groups are not in use');
+    assert.deepEqual(find(doc, '3DES-CBC').properties, [{ name: 'qguard:weak', value: 'DES/3DES' }]);
+    const suites = find(doc, 'TLS 1.3').cryptoProperties.protocolProperties.cipherSuites;
+    assert.deepEqual([suites[0].name, suites[0].identifiers], ['TLS_AES_256_GCM_SHA384', ['0x13', '0x02']]);
+    assert.deepEqual(find(doc, 'HTTP/3').cryptoProperties.protocolProperties.cryptoRefArray, ['algorithm/key-agree/x25519']);
+    assert.deepEqual([doc.services[0].endpoints, doc.services[0].properties[0]], [['https://x.example'], { name: 'qguard:grade', value: 'A' }]);
+  });
+
+  it('only refers to things it contains, once each', () => {
+    const second = { ...tlsResult, target: 'y.example:8443', http: null };
+    const doc = make(tlsResult, second), defined = [...doc.components, ...doc.services].map((c) => c['bom-ref']);
+    assert.equal(new Set(defined).size, defined.length);
+    assert.deepEqual(doc.dependencies.map((d) => d.ref).filter((ref, i, all) => all.indexOf(ref) !== i), []);
+    for (const { ref, dependsOn } of doc.dependencies) for (const r of [ref, ...dependsOn]) assert.ok(defined.includes(r), r);
+    assert.deepEqual(doc.services[1].endpoints, ['tls://y.example:8443']);
+    assert.equal(doc.components.filter((c) => c.name === 'x.example').length, 1, 'a shared certificate appears once');
+  });
+
+  it('covers SSH and IKEv2 scans', async () => {
+    const sshd = await sshServer('SSH-2.0-x', { kex: ['mlkem768x25519-sha256', 'sntrup761x25519-sha512', 'diffie-hellman-group14-sha1'], hostKeys: ['ssh-ed25519'], macs: ['hmac-sha2-256', 'none'] });
+    const gateway = await ikeServer({ groups: [31], addke: [36] });
+    try {
+      const results = await Promise.all([`ssh://127.0.0.1:${sshd.port}`, `ike://127.0.0.1:${gateway.port}`].map((t) => scan(node, t, local)));
+      const doc = make(...results);
+      assert.deepEqual(['mlkem768x25519-sha256', 'sntrup761x25519-sha512', 'diffie-hellman-group14-sha1', 'ml-kem-768', 'curve25519'].map((n) => level(doc, n)), [3, undefined, 0, 3, 0]);
+      assert.deepEqual(find(doc, 'IKEv2').cryptoProperties.protocolProperties.ikev2TransformTypes.ke, ['algorithm/kem/ml-kem-768', 'algorithm/key-agree/curve25519']);
+      assert.equal(find(doc, 'built into AEAD'), undefined);
+      assert.deepEqual(find(doc, 'none').properties, [{ name: 'qguard:weak', value: 'no integrity' }]);
+      assert.deepEqual(doc.services.map((s) => s.endpoints[0].slice(0, 6)), ['ssh://', 'ike://']);
+    } finally { await Promise.all([sshd.close(), gateway.close()]); }
+  });
+});
+
 describe('grading', () => {
   const GROUPS = { X25519MLKEM768: 'pq-hybrid', SecP384r1MLKEM1024: 'pq-hybrid', MLKEM512: 'pq', MLKEM1024: 'pq', x25519: 'classical' };
   function fake({ groups = [], chosen = null, protocols = ['TLS 1.2', 'TLS 1.3'], suites12 = [0xc030], pqCert = false, trusted = true, handshake = null } = {}) {
@@ -526,6 +625,41 @@ describe('grading', () => {
     assert.match(a.features.find((f) => f.id === 'pq_auth').detail, /^0 of 1 certificate/);
     assert.equal(assess(fake({ groups: ['x25519'], chosen: 'x25519' })).verdict, 'Not quantum-safe');
     assert.equal(assess(fake({ protocols: ['SSL 3.0'] , suites12: [] })).verdict, 'Insecure today');
+  });
+});
+
+describe('advice', () => {
+  // Each setting was tried on the real server; TESTING.md says how.
+  const advise = ({ groups = ['x25519'], chosen = 'x25519', tls13 = true, ...facts } = {}) => assess({
+    protocols: [{ id: 'TLS 1.2', supported: true }, { id: 'TLS 1.3', supported: tls13 }],
+    tls13: { groups: groups.map((name) => ({ name, kind: KIND[name], supported: true })), selected_pq_first: chosen, selected_pq_first_kind: KIND[chosen], ciphers: [] },
+    tls12: { ciphers: [registry.describeCipher(0xc030)] }, certificate: { chain: [] }, ...facts }).advice;
+  const KIND = { x25519: 'classical', X25519MLKEM768: 'pq-hybrid', X25519Kyber768Draft00: 'pq-draft' }, PQ = ['X25519MLKEM768', 'x25519'];
+  const software = (facts) => advise(facts).settings.map((s) => s.software), stack = (...names) => ({ http: { status: 200, stack: names } });
+
+  it('appears only when ML-KEM is missing', () => {
+    assert.equal(advise({ groups: PQ, chosen: 'X25519MLKEM768' }), null);
+    assert.ok(advise({ groups: PQ }), 'offered, but browsers do not get it');
+    assert.ok(advise({ groups: ['X25519Kyber768Draft00', 'x25519'], chosen: 'X25519Kyber768Draft00' }), 'draft Kyber only');
+    assert.equal(advise({ groups: PQ, modern_client: { version: null, group: null, kind: null, large_hello: 'ok', error: 'alert: handshake_failure' } }), null, 'another problem');
+  });
+
+  it('gives settings that fit the server', () => {
+    assert.deepEqual(software(), ['nginx', 'Apache', 'HAProxy', 'Caddy']);
+    assert.deepEqual([software(stack('Apache httpd')), software(stack('OpenResty (nginx)')), software(stack('Microsoft IIS'))], [['Apache'], ['nginx'], []]);
+    assert.deepEqual([software({ service: 'SMTP STARTTLS' }), software({ port: 993 }), software({ service: 'LDAP StartTLS' })], [['Postfix'], ['Dovecot'], []]);
+    const hosted = advise(stack('Cloudflare', 'nginx'));
+    assert.match(hosted.text, /^Cloudflare answers for this site/);
+    assert.deepEqual([hosted.settings, hosted.source], [[], null]);
+    assert.match(advise({ tls13: false }).text, /^Turn on TLS 1\.3 first/);
+  });
+
+  it('covers SSH and IKEv2', () => {
+    const ssh = (name, kex) => assessSsh({ ssh: { protocol_version: '2.0', software: name, kex: [{ name: kex, kind: kex.startsWith('mlkem') ? 'pq-hybrid' : 'classical' }], host_keys: [], ciphers: [], macs: [] } }).advice;
+    assert.deepEqual(ssh('OpenSSH_8.9p1', 'curve25519-sha256').settings.map((s) => s.setting), ['KexAlgorithms ^mlkem768x25519-sha256']);
+    assert.deepEqual(ssh('Cisco-1.25', 'curve25519-sha256').settings, []);
+    assert.equal(ssh('OpenSSH_10.2', 'mlkem768x25519-sha256'), null);
+    assert.match(assessIke({ ike: { ike_version: 'IKEv1' } }).advice.text, /^Move to IKEv2 first/);
   });
 });
 
@@ -729,6 +863,25 @@ describe('loopback tls', () => {
       assert.ok(r.tls12.curves.includes(r.tls12.default_curve), 'the default curve is known without asking again');
       assert.ok(connections <= 40, `${connections} connections`);
     }
+  });
+
+  it('does not mistake a mail server or an unknown name for a broken one', pqOnly, async () => {
+    let r = await faulty('not-http');                                                  // Dovecot refuses the web's protocol names
+    assert.deepEqual([r.modern_client.group, r.modern_client.error, r.tls13.pq_handshake.verified, r.http], ['X25519MLKEM768', null, true, null]);
+    assert.ok(!titles(r).includes('Current browsers cannot connect'));
+    assert.equal(r.certificate.trust_error, 'self-signed certificate');
+    r = await faulty('no-name', { ecdhCurve: 'auto' });                                // Go servers do this, with and without ML-KEM
+    assert.deepEqual([r.modern_client.large_hello, r.modern_client.group, r.tls13.pq_handshake.verified], ['ok', null, null]);
+    assert.ok(!titles(r).includes('Rejects a ClientHello with an ML-KEM key share'));
+    assert.match(r.assessment.findings.find((f) => f.title === 'Current browsers cannot connect').detail, /no certificate for this name/);
+    assert.equal(r.assessment.grade, 'B');
+  });
+
+  it('judges the certificate of a server that does not speak HTTP', async () => {
+    const server = await tlsServer(makeCert('localhost', { issuer: 'Unknown CA' })), proxy = await faultyProxy(server.port, 'not-http');
+    open.push(server, proxy);
+    const reply = await node.httpHead('127.0.0.1', proxy.port, 'localhost', 'test', 3000);
+    assert.deepEqual([reply.status, reply.trust.authorized], [null, false]);
   });
 
   it('does not blame the server for a lossy connection', pqOnly, async () => {

@@ -159,9 +159,18 @@ export function keygenFromSeed(level, d, z) {
 }
 export const keygen = (level) => keygenFromSeed(level, crypto.getRandomValues(new Uint8Array(32)), crypto.getRandomValues(new Uint8Array(32)));
 
+/** FIPS 203 section 7.2: every 12-bit coefficient of a public key must be below q. */
+function checkPublicKey(level, key) {
+  if (key.length !== sizes(level).publicKey) throw new Error('ML-KEM public key has the wrong length');
+  for (let i = 0; i < 384 * PARAMS[level].k; i += 3) {
+    const low = key[i] | (key[i + 1] & 15) << 8, high = key[i + 1] >> 4 | key[i + 2] << 4;
+    if (low >= Q || high >= Q) throw new Error('ML-KEM public key is not valid');
+  }
+}
+
 /** Deterministic encapsulation with the 32-byte message m. */
 export function encapsulateWith(level, publicKey, m) {
-  if (publicKey.length !== sizes(level).publicKey) throw new Error('ML-KEM public key has the wrong length');
+  checkPublicKey(level, publicKey);
   const g = sha3_512(concat(m, sha3_256(publicKey)));
   return { sharedSecret: g.slice(0, 32), ciphertext: pkeEncrypt(level, publicKey, m, g.subarray(32)) };
 }
@@ -174,6 +183,7 @@ export function decapsulate(level, privateKey, ciphertext) {
   if (ciphertext.length !== size.ciphertext) throw new Error('ML-KEM ciphertext has the wrong length');
   const dk = privateKey.subarray(0, 384 * k), ek = privateKey.subarray(384 * k, 768 * k + 32);
   const h = privateKey.subarray(768 * k + 32, 768 * k + 64), z = privateKey.subarray(768 * k + 64);
+  if (sha3_256(ek).some((byte, i) => byte !== h[i])) throw new Error('ML-KEM private key is not valid');   // section 7.3
   const m = pkeDecrypt(level, dk, ciphertext);
   const g = sha3_512(concat(m, h));
   const again = pkeEncrypt(level, ek, m, g.subarray(32));

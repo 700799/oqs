@@ -3,6 +3,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { cbom } from '../public/cbom.js';
 import * as net from '../src/net-node.js';
 import { VERSION, denied, family, parseTarget, portAllowed, scan, targetKey } from '../src/scan.js';
 
@@ -12,6 +13,7 @@ usage: qguard [options] [target ...]
   target                host, host:port, or URL such as ssh://host, ike://host, smtp://host:587
   -f, --targets-file F  file with one target per line (# comments allowed)
   -o, --output F        write the JSON report here (default: one summary line per target)
+      --cbom F          also write a cryptographic bill of materials here (CycloneDX 1.6 JSON)
       --previous SRC    path or URL of an earlier report; its targets are rescanned and kept
       --forget LIST     targets to drop from the report
       --only-new        reuse previous results; scan only targets named on the command line or missing
@@ -76,7 +78,7 @@ async function main() {
   const { values: args, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      'targets-file': { type: 'string', short: 'f' }, output: { type: 'string', short: 'o' }, previous: { type: 'string' },
+      'targets-file': { type: 'string', short: 'f' }, output: { type: 'string', short: 'o' }, cbom: { type: 'string' }, previous: { type: 'string' },
       forget: { type: 'string', default: '' }, 'only-new': { type: 'boolean', default: false },
       'project-url': { type: 'string', default: process.env.CI_PROJECT_URL ?? '' }, ref: { type: 'string', default: process.env.CI_DEFAULT_BRANCH ?? 'main' },
       jobs: { type: 'string', short: 'j', default: '4' }, timeout: { type: 'string', short: 't', default: '8' },
@@ -141,10 +143,11 @@ async function main() {
     project_url: args['project-url'], ref: args.ref,
     results: [...results.keys()].sort().map((t) => results.get(t)),
   };
-  if (args.output) {
-    await mkdir(dirname(resolve(args.output)), { recursive: true });
-    await writeFile(args.output, JSON.stringify(report, null, 1));
-    note(`wrote ${args.output} (${results.size} targets)`);
+  for (const [path, make] of [[args.output, (r) => r], [args.cbom, (r) => cbom(r)]]) {
+    if (!path) continue;
+    await mkdir(dirname(resolve(path)), { recursive: true });
+    await writeFile(path, JSON.stringify(make(report), null, 1));
+    note(`wrote ${path} (${results.size} targets)`);
   }
   if (args.json) console.log(JSON.stringify(report, null, 1));
   return 0;

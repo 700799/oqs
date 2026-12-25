@@ -106,7 +106,7 @@ def _payload(next_type, body):
     return struct.pack("!BBH", next_type, 0, 4 + len(body)) + body
 
 
-def build_sa_init(spi, props, ke_group, ke_data, cookie=None):
+def build_sa_init(spi, nonce, props, ke_group, ke_data, cookie=None):
     sa = b"".join(build_proposal(n + 1, last=(n == len(props) - 1), **p) for n, p in enumerate(props))
     chain = []
     if cookie is not None:
@@ -114,7 +114,7 @@ def build_sa_init(spi, props, ke_group, ke_data, cookie=None):
     chain += [
         (P_SA, sa),
         (P_KE, struct.pack("!HH", ke_group, 0) + ke_data),
-        (P_NONCE, os.urandom(32)),
+        (P_NONCE, nonce),
         (P_NOTIFY, struct.pack("!BBH", 0, 0, N_FRAGMENTATION)),
         (P_NOTIFY, struct.pack("!BBH", 0, 0, N_INTERMEDIATE)),
         (P_NOTIFY, struct.pack("!BBH", 0, 0, N_USE_PPK)),
@@ -188,15 +188,16 @@ class Prober:
         self.packets = 0
 
     def exchange(self, props, ke_group, ke_data=None, follow=True):
-        """One IKE_SA_INIT round trip; follows COOKIE and (optionally) INVALID_KE_PAYLOAD once each."""
+        """One IKE_SA_INIT round trip; follows COOKIE and (optionally) one INVALID_KE_PAYLOAD."""
         ke_data = ke_data if ke_data is not None else key_share(ke_group)
-        cookie = None
-        for _ in range(3):
-            spi = os.urandom(8)
-            reply = self._send(build_sa_init(spi, props, ke_group, ke_data, cookie), spi)
+        # A busy gateway asks for its cookie back before it does any work. That only counts when the
+        # request is otherwise unchanged (RFC 7296 section 2.6), so keep the SPI and the nonce.
+        spi, nonce, cookie = os.urandom(8), os.urandom(32), None
+        for _ in range(4):
+            reply = self._send(build_sa_init(spi, nonce, props, ke_group, ke_data, cookie), spi)
             if reply is None or reply["major"] != 2:
                 return reply
-            if N_COOKIE in reply["notifies"] and cookie is None:
+            if reply["notifies"].get(N_COOKIE, cookie) != cookie:
                 cookie = reply["notifies"][N_COOKIE]
                 continue
             wanted = reply["notifies"].get(N_INVALID_KE)
@@ -300,6 +301,11 @@ def probe(address, port=500, timeout=3.0):
     # ML-KEM as an additional key exchange: needs a complete reply naming the ADDKE1 transform.
     if supported or main["has_sa"]:
         for kem in MLKEM:
+            # Every complete reply leaves a half-open connection behind, and strongSwan ignores an
+            # address that has five, so do not ask for what the first exchange has already shown.
+            if main["transforms"].get(ADDKE1, (None,))[0] == kem:
+                info["mlkem"].append({"id": kem, "name": KE_NAMES[kem], "supported": True})
+                continue
             reply = prober.exchange(proposals(supported or [chosen_group], [kem], encr_cbc=weak_ciphers[5:]),
                                     chosen_group)
             ok = bool(reply and reply["major"] == 2 and reply["transforms"].get(ADDKE1, (None,))[0] == kem)

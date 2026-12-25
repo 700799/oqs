@@ -72,6 +72,7 @@
     var m = r.modern_client, h3 = r.http3, others = r.other_addresses || [];
     if (!m) return [];
     var hello = { ok: "Accepted, also when it arrives in two pieces", split: "Only when it arrives in one piece", size: "Dropped; a smaller request works" };
+    if (m.error && !m.group) hello.ok = "Arrives, but the server refuses the connection";
     var got = function (x) { return x.group || (x.error ? "No answer (" + x.error + ")" : "no TLS 1.3 group"); };
     return [
       ["Key exchange a current browser gets", m.error ? "None: " + m.error : m.large_hello === "size" ? "None: the request is dropped (a smaller one gets " + m.group + ")" : m.group || (m.version + ", classical")],
@@ -89,6 +90,35 @@
     });
   }
 
+  // The same file `qguard --cbom` writes: an inventory other security tools can read.
+  function inventoryButton(r) {
+    var button = h("button", { type: "button", class: "small", text: "Download crypto inventory (CycloneDX)" });
+    button.addEventListener("click", function () {
+      import("./cbom.js").then(function (m) {
+        var report = { generated_at: r.scanned_at, scanner_version: state.report.scanner_version, results: [r] };
+        var url = URL.createObjectURL(new Blob([JSON.stringify(m.cbom(report), null, 1)], { type: "application/vnd.cyclonedx+json" }));
+        h("a", { href: url, download: "qguard-" + r.target.replace(/[^a-z0-9.-]+/gi, "-") + ".cdx.json" }).click();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 10000);
+      }).catch(function () { button.textContent = "The inventory could not be created"; });
+    });
+    return button;
+  }
+
+  function adviceSection(a) {
+    var box = h("div", { class: "advice" }, h("h3", { text: "How to add post-quantum key exchange" }), h("p", { text: a.text }));
+    a.settings.forEach(function (s) {
+      box.appendChild(h("div", { class: "fix" },
+        h("p", null, h("strong", { text: s.software }), ", " + s.where + ":"),
+        h("pre", null, h("code", { text: s.setting })),
+        h("p", { class: "muted", text: "Needs " + s.needs + "." })));
+    });
+    if (a.source) {
+      box.appendChild(h("p", { class: "muted" }, "Groups as recommended by TLSRef. Complete configurations: ",
+        h("a", { href: a.source, rel: "noopener", text: a.source.replace("https://", "") }), "."));
+    }
+    return box;
+  }
+
   function details(r) {
     var body = h("div", { class: "body" });
     if (r.status !== "ok") {
@@ -98,6 +128,7 @@
     }
     var a = r.assessment;
     body.appendChild(h("p", { class: "summary-line" }, h("strong", { text: a.verdict + ". " }), a.summary));
+    body.appendChild(inventoryButton(r));
 
     var ul = h("ul", { class: "findings" });
     a.findings.forEach(function (f) {
@@ -106,6 +137,7 @@
         h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
     });
     body.appendChild(ul);
+    if (a.advice) body.appendChild(adviceSection(a.advice));
     if (a.features && a.features.length) {
       body.appendChild(h("h3", { text: "Quantum-safe features" }));
       var STATUS = { yes: ["Yes", "good"], partial: ["Partly", "warn"], no: ["No", "bad"], unknown: ["Not visible", ""] };

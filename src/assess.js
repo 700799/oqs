@@ -18,6 +18,7 @@
 //       NULL/export/anonymous cipher suites, or RSA/DH keys under 1024 bits.
 //
 // Output is kept identical (keys, key order, strings) to python/qguard/assess.py.
+import * as advice from './advice.js';
 
 const GOOD = 'good', INFO = 'info', WARN = 'warn', BAD = 'bad';
 const YES = 'yes', NO = 'no', PARTIAL = 'partial', UNKNOWN = 'unknown';
@@ -147,8 +148,9 @@ export function assess(result) {
 
   if (client?.error && !client.group) {
     add(WARN, 'Key exchange', 'Current browsers cannot connect',
-      `The server refused a ClientHello like the one browsers send (${str(client.error)}). It needs a key exchange ` +
-      'group, cipher suite or certificate type that they do not offer.');
+      `The server refused a ClientHello like the one browsers send (${str(client.error)}). ` +
+      (/internal_error|unrecognized_name/.test(client.error) ? 'It refuses other clients too: most often it has no certificate for this name.'
+        : 'It needs a key exchange group, cipher suite or certificate type that they do not offer.'));
   }
   if (client?.large_hello === 'split') {
     add(WARN, 'Key exchange', 'Breaks when the ClientHello arrives in pieces',
@@ -356,6 +358,9 @@ export function assess(result) {
     grade, verdict, summary, key_exchange: kex, authentication: auth, default_group: defaultGroup,
     findings: bySeverity(findings),
   };
+  // Nothing to add when ML-KEM reaches browsers, or when the trouble is not the choice of groups.
+  const missing = kex !== 'pq' || !(defaultPq || client?.error);
+  assessment.advice = missing ? advice.tls(result, protocols['TLS 1.3']) : null;
   assessment.features = tlsFeatures(result, assessment);
   return assessment;
 }
@@ -413,6 +418,7 @@ function finish(grade, kex, auth, defaultGroup, findings, pqSummary, classicalSu
 /** Grade an SSH server from its KEXINIT. Same scale as TLS. */
 export function assessSsh(result) {
   const assessment = gradeSsh(result.ssh);
+  assessment.advice = assessment.key_exchange === 'pq' ? null : advice.ssh(result);
   assessment.features = sshFeatures(result);
   return assessment;
 }
@@ -517,6 +523,7 @@ function gradeSsh(ssh) {
 /** Grade an IKEv2 gateway from its IKE_SA_INIT behaviour. */
 export function assessIke(result) {
   const assessment = gradeIke(result.ike);
+  assessment.advice = assessment.key_exchange === 'pq' ? null : advice.ike(result);
   assessment.features = ikeFeatures(result);
   return assessment;
 }

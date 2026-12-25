@@ -164,6 +164,7 @@ class Scanner:
         self.allow_private = allow_private
         self.address = None
         self.banner = None
+        self.alpn = ["h2", "http/1.1"]   # emptied when the server turns out not to speak HTTP
         self.public_keys = []     # every ephemeral Diffie-Hellman value the server sent, to spot reuse
 
     def _prelude(self, sock):
@@ -290,8 +291,15 @@ class Scanner:
     def _exchange(self, **options):
         """One real TLS 1.3 key exchange, far enough to decrypt the server's flight."""
         # A silent server is tried several times, so do not wait the full time on each.
-        got = tls13mod.handshake(self.address, self.port, self.host, timeout=min(self.timeout, 5.0),
-                                 prelude=self._prelude, **options)
+        offered = self.alpn
+        try:
+            got = tls13mod.handshake(self.address, self.port, self.host, timeout=min(self.timeout, 5.0),
+                                     prelude=self._prelude, alpn=offered, **options)
+        except tls13mod.HandshakeError as exc:
+            if not offered or exc.alert != "no_application_protocol":
+                raise
+            self.alpn = []                # a mail server, for example; its own clients do not ask for HTTP
+            return self._exchange(**options)
         if got["server_public"]:
             self.public_keys.append(got["server_public"])
         return got
@@ -332,7 +340,17 @@ class Scanner:
         if joined:
             again = attempt(split=True)
             return facts(again, "ok") if again else facts(joined, "split")
+        refusal = last[0]
         small = attempt(small=True)
+        asked_again = small and small[0] and small[0]["version"] == "TLSv1.3" and not small[0]["certs"]
+        if asked_again and getattr(refusal, "alert", None):
+            # The easier hello was only asked to try again with another group, so it proves little:
+            # a server without a certificate for this name gets that far and then refuses everyone.
+            try:
+                self._exchange(groups=[0x001D, 0x0017])
+            except _FAILURES as exc:
+                if getattr(exc, "alert", None) == refusal.alert:
+                    return facts((None, refusal), "ok")
         return facts(small, "size" if small else None)
 
     def verify_group(self, code, failures=0):
@@ -414,15 +432,21 @@ class Scanner:
         return {"port": port, "group": None if group is None else registry.group_name(group),
                 "kind": None if group is None else registry.group_kind(group), "error": error}
 
-    def _wrap(self, context, alpn):
-        context.set_alpn_protocols(alpn)
+    def _wrap(self, context, alpn=None):
+        alpn = self.alpn and (alpn or self.alpn)
+        if alpn:
+            context.set_alpn_protocols(alpn)
         sock = socket.create_connection((self.address, self.port), timeout=self.timeout)
         try:
             self._prelude(sock)
             return context.wrap_socket(sock, server_hostname=self.host)
-        except BaseException:
+        except BaseException as exc:
             sock.close()
-            raise
+            if not alpn or "NO_APPLICATION_PROTOCOL" not in (getattr(exc, "reason", None) or ""):
+                raise
+        self.alpn = []
+        context.set_alpn_protocols([])
+        return self._wrap(context)
 
     def full_handshake(self):
         """Complete a real handshake with the stdlib to read the certificate
@@ -437,7 +461,7 @@ class Scanner:
             if curve:
                 context.set_ecdh_curve(curve)
             try:
-                with self._wrap(context, ["h2", "http/1.1"]) as tls:
+                with self._wrap(context) as tls:
                     cert["trusted"] = True
                     ders = self._chain(tls)
                     self._describe_conn(tls, conn)
@@ -460,7 +484,7 @@ class Scanner:
             except (ssl.SSLError, ValueError):
                 pass
             try:
-                with self._wrap(ctx, ["h2", "http/1.1"]) as tls:
+                with self._wrap(ctx) as tls:
                     ders = self._chain(tls)
                     self._describe_conn(tls, conn)
                     conn.pop("error", None)
@@ -601,7 +625,7 @@ class Scanner:
         cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
         result["connection"] = conn
         result["certificate"] = cert
-        result["http"] = self.http() if self.proto == "tls" else None
+        result["http"] = self.http() if self.proto == "tls" and self.alpn else None
         result["http3"] = self.http3(result["http"])
         result["other_addresses"] = self.other_addresses(addrs)
         # Two connections with the same "ephemeral" key: it was not thrown away after the first.

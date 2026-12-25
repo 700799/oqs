@@ -23,6 +23,8 @@ Output is kept identical (keys, key order, strings) to src/assess.js.
 import re
 from datetime import datetime, timezone
 
+from . import advice
+
 GOOD, INFO, WARN, BAD = "good", "info", "warn", "bad"
 PQ_KINDS = ("pq-hybrid", "pq")
 
@@ -176,9 +178,12 @@ def assess(result):
 
     if client and client.get("error") and not client.get("group"):
         findings.append(_finding(WARN, "Key exchange", "Current browsers cannot connect",
-                                 "The server refused a ClientHello like the one browsers send (%s). It needs a key "
-                                 "exchange group, cipher suite or certificate type that they do not offer."
-                                 % client["error"]))
+                                 "The server refused a ClientHello like the one browsers send (%s). %s" % (
+                                     client["error"],
+                                     "It refuses other clients too: most often it has no certificate for this name."
+                                     if re.search("internal_error|unrecognized_name", client["error"]) else
+                                     "It needs a key exchange group, cipher suite or certificate type that they do "
+                                     "not offer.")))
     if client and client["large_hello"] == "split":
         findings.append(_finding(WARN, "Key exchange", "Breaks when the ClientHello arrives in pieces",
                                  "A post-quantum key share makes the first message larger than one network packet. "
@@ -404,6 +409,9 @@ def assess(result):
         "default_group": default_group,
         "findings": findings,
     }
+    # Nothing to add when ML-KEM reaches browsers, or when the trouble is not the choice of groups.
+    missing = kex != "pq" or not (default_pq or (client and client.get("error")))
+    assessment["advice"] = advice.tls(result, protocols.get("TLS 1.3")) if missing else None
     assessment["features"] = tls_features(result, assessment)
     return assessment
 
@@ -430,6 +438,7 @@ def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_sum
 
 def assess_ssh(result):
     assessment = _assess_ssh(result)
+    assessment["advice"] = None if assessment["key_exchange"] == "pq" else advice.ssh(result)
     assessment["features"] = ssh_features(result, assessment)
     return assessment
 
@@ -533,6 +542,7 @@ def _assess_ssh(result):
 
 def assess_ike(result):
     assessment = _assess_ike(result)
+    assessment["advice"] = None if assessment["key_exchange"] == "pq" else advice.ike(result)
     assessment["features"] = ike_features(result, assessment)
     return assessment
 
