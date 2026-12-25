@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from . import __version__
 from . import scan as scan_module
+from .cbom import cbom
 from .scan import denied, family, parse_target, port_allowed, scan, target_key
 
 
@@ -95,6 +96,8 @@ def main(argv=None):
                         help="host, host:port, or URL such as ssh://host, ike://host, smtp://host:587")
     parser.add_argument("-f", "--targets-file", help="file with one target per line (# comments allowed)")
     parser.add_argument("-o", "--output", help="write JSON report here (default: stdout summary only)")
+    parser.add_argument("--cbom", metavar="FILE",
+                        help="also write a cryptographic bill of materials here (CycloneDX 1.6 JSON)")
     parser.add_argument("--previous", help="path or URL of an earlier report; its hosts are rescanned and kept")
     parser.add_argument("--forget", default="", help="targets to drop from the report")
     parser.add_argument("--only-new", action="store_true",
@@ -181,11 +184,12 @@ def main(argv=None):
         "ref": args.ref,
         "results": [results[t] for t in sorted(results)],
     }
-    if args.output:
-        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-        with open(args.output, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=1)
-        print("wrote %s (%d targets)" % (args.output, len(results)), file=sys.stderr)
+    for path, make in ((args.output, lambda r: r), (args.cbom, cbom)):
+        if path:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(make(report), handle, indent=1)
+            print("wrote %s (%d targets)" % (path, len(results)), file=sys.stderr)
     if args.json:
         json.dump(report, sys.stdout, indent=1)
     return 0

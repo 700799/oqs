@@ -4,6 +4,8 @@ Sources: IANA "TLS Parameters" registry, RFC 8446, FIPS 203/204/205,
 RFC 10024 (ML-KEM hybrids), draft-ietf-tls-mlkem, OpenSSL's tlsgroups.h and tlssigalgs.h.
 """
 
+import re
+
 VERSIONS = {
     0x0300: "SSL 3.0",
     0x0301: "TLS 1.0",
@@ -203,12 +205,13 @@ def describe_cipher(code):
     else:
         kex, fs = "RSA key transport", False
 
+    algorithm = re.sub(r"_(SHA\d*|MD5)$", "", name[4:] if tls13 else name.split("WITH_")[-1])
     if "CHACHA20" in name:
         enc, bits = "ChaCha20-Poly1305", 256
     elif "_256_" in name:
-        enc, bits = name.split("WITH_")[-1].rsplit("_", 1)[0] if not tls13 else "AES-256-GCM", 256
+        enc, bits = algorithm if not tls13 else "AES-256-GCM", 256
     elif "_128_" in name:
-        enc, bits = name.split("WITH_")[-1].rsplit("_", 1)[0] if not tls13 else name[4:].rsplit("_", 1)[0], 128
+        enc, bits = algorithm, 128
     elif "3DES" in name:
         enc, bits = "3DES-CBC", 112
     elif "NULL" in name:

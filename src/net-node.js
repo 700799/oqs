@@ -73,10 +73,10 @@ export async function resolve(host) {
  * One HEAD request over the platform's own TLS stack. Also reports whether
  * Node's certificate store trusts the chain.
  */
-export function httpHead(address, port, host, userAgent, timeoutMs) {
+export function httpHead(address, port, host, userAgent, timeoutMs, web = true) {
   return new Promise((resolve) => {
     const isIp = net.isIP(host) !== 0;
-    const socket = tls.connect({ host: address, port, servername: isIp ? undefined : host, rejectUnauthorized: false, ALPNProtocols: ['http/1.1'] });
+    const socket = tls.connect({ host: address, port, servername: isIp ? undefined : host, rejectUnauthorized: false, ...(web && { ALPNProtocols: ['http/1.1'] }) });
     let data = '', trust = null;
     const finish = () => {
       clearTimeout(timer);
@@ -95,10 +95,16 @@ export function httpHead(address, port, host, userAgent, timeoutMs) {
     socket.setEncoding('latin1');
     socket.on('secureConnect', () => {
       trust = { authorized: socket.authorized, error: socket.authorized ? null : String(socket.authorizationError || 'validation failed') };
+      if (!web) return finish();
       socket.write(`HEAD / HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ${userAgent}\r\nAccept: */*\r\nConnection: close\r\n\r\n`);
     });
     socket.on('data', (chunk) => { data += chunk; if (data.includes('\r\n\r\n') || data.length > 65536) finish(); });
-    socket.on('error', finish);
+    socket.on('error', (err) => {
+      // It does not speak HTTP (a mail server, for example), but its certificate can still be judged.
+      if (!web || !/NO_APPLICATION_PROTOCOL/.test(err.code)) return finish();
+      clearTimeout(timer);
+      resolve(httpHead(address, port, host, userAgent, timeoutMs, false));
+    });
     socket.on('close', finish);
   });
 }

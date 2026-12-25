@@ -23,7 +23,7 @@ export function describeCipher(code) {
   else [kex, fs] = ['RSA key transport', false];
 
   const body = tls13 ? name.slice(4) : name.split('WITH_').pop();
-  const algo = body.slice(0, body.lastIndexOf('_'));
+  const algo = body.replace(/_(SHA\d*|MD5)$/, '');
   let enc, bits;
   if (name.includes('CHACHA20')) [enc, bits] = ['ChaCha20-Poly1305', 256];
   else if (name.includes('_256_')) [enc, bits] = [tls13 ? 'AES-256-GCM' : algo, 256];

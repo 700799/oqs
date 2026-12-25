@@ -3,24 +3,28 @@
 What is tested in qguard, how, what each test proves, and what is not tested.
 Written for someone who wants to check the claims rather than take them on trust.
 
-Last full run: 2026-12-22, version 2.2.0, Node 22.23.5 and Python 3 with OpenSSL 3.5.9 and `cryptography` 50.0.1.
+Last full run: 2026-12-25, version 2.3.0, Node 22.23.5 and Python 3 with OpenSSL 3.5.9 and `cryptography` 50.0.1.
 
 | Suite | File | Tests | Result | Time |
 |---|---|---|---|---|
-| JavaScript | `test/scanner.test.mjs` | 57 in 10 groups | 57 pass, 0 fail, 0 skipped | about 8 s |
-| Python | `python/tests/test_qguard.py` | 55 in 8 classes | 55 pass, 0 fail, 0 skipped | about 16 s |
-| Grader comparison | `tools/parity.py`, `tools/parity.mjs` | 20,000 random results | 0 differences | about 5 s |
+| JavaScript | `test/scanner.test.mjs` | 69 in 12 groups | 69 pass, 0 fail, 0 skipped | about 11 s |
+| Python | `python/tests/test_qguard.py` | 66 in 10 classes | 66 pass, 0 fail, 0 skipped | about 17 s |
+| Grader comparison | `tools/parity.py`, `tools/parity.mjs` | 20,000 random results and about 2,000 inventories | 0 differences | about 10 s |
+| ML-KEM and ChaCha20-Poly1305 against Wycheproof | `tools/wycheproof.mjs` | 2,041 | 0 fail, 9 skipped (nonce sizes TLS does not use) | about 2 s plus the download |
+| Inventories against the CycloneDX 1.6 schema | `tools/cbom_schema.py` | 500 of the random inventories | 0 invalid | about 10 s |
 
 ```sh
 npm test                                              # JavaScript
 cd python && python3 -m unittest discover -s tests -v # Python
-python3 tools/parity.py 20000 | node tools/parity.mjs # both graders
+python3 tools/parity.py 20000 | node tools/parity.mjs /tmp/inventories.json   # both graders and inventory writers
+python3 tools/cbom_schema.py /tmp/inventories.json    # needs `pip install jsonschema`
+node tools/wycheproof.mjs                             # downloads vectors pinned by commit and SHA-256
 ```
 
 A further check, `notebooks/qguard_tour.ipynb`, runs all components together and is executed in CI;
 it does contact one public host.
 
-Neither suite touches the internet. Everything that needs a server starts one on `127.0.0.1`.
+The two suites do not touch the internet; the Wycheproof and schema checks download pinned files. Everything that needs a server starts one on `127.0.0.1`.
 
 ## Contents
 
@@ -149,10 +153,10 @@ JavaScript fixtures are in `test/helpers.mjs`; Python fixtures are at the top of
 |---|---|---|
 | `makeCert` / `make_cert` | Self-signed ECDSA P-256 certificate for `localhost`, built at test time | Real certificate |
 | `tlsServer` / `LoopbackServer` | TLS server from the platform's TLS library, answering HTTP with `Server: nginx` and an HTTP/3 `Alt-Svc` header. Options narrow versions, ciphers and groups. An SMTP mode speaks a Postfix-style greeting and STARTTLS first; a `plain` mode omits STARTTLS | Real TLS (OpenSSL) |
-| `faultyProxy` / `FaultyProxy` | TCP proxy in front of a healthy TLS server that breaks one thing: reads only the first packet, drops large requests, drops the first two, loses connections, damages the ML-KEM ciphertext, erases the downgrade marker, or repeats an X25519 key | Real TLS behind it |
+| `faultyProxy` / `FaultyProxy` | TCP proxy in front of a healthy TLS server that does one thing differently: reads only the first packet, drops large requests, drops the first two, loses connections, damages the ML-KEM ciphertext, erases the downgrade marker, repeats an X25519 key, refuses web protocol names as Dovecot does, or has no certificate for the name as Go servers do | Real TLS behind it |
 | `quicServer` / `FakeQUIC` | Decrypts the client's QUIC Initial packet and answers with a HelloRetryRequest for one group. Can demand address validation first, refuse, or stay silent | Fake: no handshake is completed |
 | `sshServer` / `FakeSSH` | Sends a banner and `KEXINIT` with chosen algorithm lists, and completes `mlkem768x25519-sha256` with a signed reply. Can use a wrong secret or hang up | Real key exchange and signature; no encrypted session after it |
-| `ikeServer` / `FakeIKE` | UDP responder with a fixed policy: picks a proposal, answers `INVALID_KE_PAYLOAD` when the key share is for another group, or `NO_PROPOSAL_CHOSEN`. Written separately from the scanner's parser so the two check each other | Fake: no key exchange is performed |
+| `ikeServer` / `FakeIKE` | UDP responder with a fixed policy: picks a proposal, answers `INVALID_KE_PAYLOAD` when the key share is for another group, or `NO_PROPOSAL_CHOSEN`. With `guarded` it limits half-open connections as strongSwan does: cookies from the third, silence from the fifth. Written separately from the scanner's parser so the two check each other | Fake: no key exchange is performed |
 | `fake(...)` / `fake_result(...)` | Builds a scan result by hand for the grading tests | No network |
 
 Loopback scans pass `allowPrivate: true`. That switch exists only for tests and the command
@@ -185,7 +189,7 @@ implementation's reading of the standard would show up as a disagreement.
 `knows the registry` also covers the code points added in 2.2: `curveSM2MLKEM768`, SLH-DSA schemes, static ECDH and
 CCM suites, Brainpool curves.
 
-### 3.2 `ml-kem (FIPS 203)` (5 tests)
+### 3.2 `ml-kem (FIPS 203)` (6 tests)
 
 | Test | Checks | Why it matters |
 |---|---|---|
@@ -194,6 +198,7 @@ CCM suites, Brainpool curves.
 | matches the NIST encapsulation vectors | 6 vectors: public key and message `m` to ciphertext and secret | See 1.1 |
 | matches the NIST decapsulation vectors, including rejected ciphertexts | 12 vectors, 6 of them invalid ciphertexts | See 1.1 |
 | round-trips fresh keys and rejects tampering | For 512, 768, 1024: key and ciphertext sizes; decapsulation returns the encapsulated secret; one flipped bit gives a different secret; a short ciphertext throws `wrong length` | Covers the random-key path the vectors do not use |
+| refuses keys that FIPS 203 calls invalid | A public key with a coefficient of 3329 or more, one of the wrong length, and a private key whose hash does not fit are refused | FIPS 203 section 7 requires these checks. Wycheproof found that they were missing |
 
 ### 3.3 `abuse guards` (4 tests)
 
@@ -204,7 +209,7 @@ CCM suites, Brainpool curves.
 | matches the deny list with subdomains | `example.mil` blocks itself and `a.b.example.mil`, not `notexample.mil` |
 | enforces command-line limits | Runs the real CLI: more targets than `--max-adhoc`; SSH and IKE without opt-in; non-standard port; a deny-listed host (exit code 2); `localhost` |
 
-### 3.4 `ssh` (6 tests)
+### 3.4 `ssh` (8 tests)
 
 | Test | Fake server | Expected |
 |---|---|---|
@@ -213,13 +218,16 @@ CCM suites, Brainpool curves.
 | completes a real ML-KEM key exchange and checks the signature | Ed25519, ECDSA and RSA host keys; a wrong secret; a hang-up; a host key type that cannot be checked; RSA 1024 | Verified and grade A for the first three; "shared secrets differ", grade B, "Partly quantum-safe"; not testable is no penalty; the short RSA key gives B |
 | puts a broken cipher above a post-quantum key exchange | `sntrup761` with RC4 | Grade F, "Insecure today" |
 | looks at both directions | Weak cipher and MAC offered only from client to server | Both found |
+| recognises weak methods under their Kerberos, numeric and vendor names | `gss-group1-sha1-...`, `gss-gex-sha1-...`, NIST curves by number, `@vendor` suffixes | Rated like the plain method |
+| does not list extension signals as key exchange methods | `ext-info-s`, `kex-strict-...`, `kexguess2@matt.ucc.asn.au` | Not listed |
 | handles SSH-1 and non-SSH services | `SSH-1.5-old`; an HTTP error line | Grade F; clean error "SSH probe failed" |
 
-### 3.5 `ikev2` (3 tests)
+### 3.5 `ikev2` (4 tests)
 
 | Test | Fake gateway | Expected |
 |---|---|---|
 | detects ML-KEM as an additional key exchange | Accepts curve25519 and modp2048, ML-KEM-768 as additional key exchange (RFC 9370), announces PPK | Both groups and ML-KEM-768 found; AES-GCM-256 negotiated; PPK and intermediate exchange true; 3DES not accepted; vendor "strongSwan"; grade A |
+| gives a busy gateway its cookie back and leaves few connections half-open | `guarded`, all three ML-KEM levels and 3DES | Everything found with one cookie and four half-open connections |
 | grades classical and weak gateways | (a) ecp256 + modp2048; (b) modp1024 with 3DES | (a) both groups found, which needs the `INVALID_KE_PAYLOAD` retry; grade C. (b) grade D. Groups 1 and 22 are found and weak |
 | handles IKEv1, silence and platforms without UDP | Version byte 0x10; a socket that never answers; an adapter with `supportsUdp: false` | "IKEv1" grade D; "no IKEv2 answer"; "needs UDP" |
 
@@ -299,13 +307,31 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | decodes the server packet of RFC 9001 appendix A.3 | The packet published in the standard decrypts to the expected ServerHello |
 | asks a QUIC server for its group | ML-KEM, classical, address validation first, refusal, silence |
 
-### 3.10 `loopback tls` (14 tests)
+### 3.10 `cyclonedx inventory` (3 tests)
+
+| Test | Checks |
+|---|---|
+| lists protocols, algorithms with their NIST level, and certificates | Levels for hybrids, pure ML-KEM, ML-DSA, AES and classical methods; draft Kyber has none; refused groups are absent; weak ciphers are marked |
+| only refers to things it contains, once each | Every reference resolves, none is defined twice, a certificate shared by two services appears once |
+| covers SSH and IKEv2 scans | From real scans of the fake servers |
+
+### 3.11 `advice` (3 tests)
+
+| Test | Checks |
+|---|---|
+| appears only when ML-KEM is missing | Missing, offered but not given to browsers, draft Kyber only: yes. Working, or refused for another reason: no |
+| gives settings that fit the server | By recognised software, by mail protocol and port; none for a hosting service or untested software |
+| covers SSH and IKEv2 | OpenSSH gets its setting, other SSH software only the text; IKEv1 is told to move first |
+
+### 3.12 `loopback tls` (16 tests)
 
 | Test | Server | Expected |
 |---|---|---|
 | scans a default server | Stock | See 1.3 |
 | completes a real key exchange with every post-quantum group | One group each, TLS 1.3 only | See 1.2 |
 | finds servers that break on a browser-sized ClientHello | Reads-once and drops-large proxies; also a TLS 1.2-only server; also with 40 connections and 40 ms of delay | `split` and `size`. With few connections the broken key exchange is still confirmed and nothing on the TLS 1.3 side is cut short |
+| does not mistake a mail server or an unknown name for a broken one | Proxies that refuse web protocol names, or have no certificate for the name | The first is scanned like any other; the second says so and does not blame ML-KEM |
+| judges the certificate of a server that does not speak HTTP | The same refusal, unknown CA | Trust is still checked |
 | does not blame the server for a lossy connection | Lossy proxy; two failures, then recovery; an extra ML-KEM group that fails twice | Same report as without loss |
 | finds a broken ML-KEM exchange, a missing downgrade marker and reused keys | One proxy fault each | Each gives its own finding |
 | separates what browsers get from what the server supports | `SecP384r1MLKEM1024` with X25519; `MLKEM1024` only | ML-KEM supported and verified, browsers get X25519 or cannot connect |
@@ -330,10 +356,12 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | `BrowserViewTests` (8) | One per topic in 3.8, plus `certificate_problem` | Name, dates and self-signature are judged without OpenSSL |
 | `ParsingTests` (7) | `parse_target`, `client_hello_shape`, `parse_hello_retry_request`, `parse_alert_and_garbage`, `registry`, `fingerprint` | Bad targets include shell-injection shapes (`a;rm -rf /`, `$(id).com`). The HelloRetryRequest is split across two TLS records to test reassembly. An alert, an HTTP reply and an empty reply are each classified |
 | `AbuseGuardTests` (4) | `public_address`, `private_targets_refused`, `denylist`, `cli_limits` | `cli_limits` also checks that nothing is written when every target is refused |
-| `SSHTests` (5) | `modern_server`, `classical_and_weak`, `real_key_exchange`, `both_directions`, `ssh1_and_not_ssh` | Adds: RC4 (`arcfour`) gives F even with a post-quantum key exchange; classical-only modern server gives C |
-| `IKETests` (6) | `mlkem_gateway`, `classical_gateway`, `weak_gateway`, `groups_from_untrusted_parameters`, `ikev1_and_silence`, `cli_requires_opt_in` | Same cases as JavaScript |
+| `SSHTests` (7) | `modern_server`, `classical_and_weak`, `real_key_exchange`, `both_directions`, `weak_methods_under_other_names`, `extension_signals_are_not_methods`, `ssh1_and_not_ssh` | Adds: RC4 (`arcfour`) gives F even with a post-quantum key exchange; classical-only modern server gives C |
+| `InventoryTests` (2) | `tls_result`, `command_line_writes_ssh_inventory` | The second runs `--cbom` |
+| `AdviceTests` (4) | `only_when_ml_kem_is_missing`, `settings_fit_the_server`, `same_groups_everywhere`, `ssh_and_ikev2` | Adds: every TLS setting names the same groups in the same order |
+| `IKETests` (7) | `mlkem_gateway`, `gateway_that_wants_its_cookie_back`, `classical_gateway`, `weak_gateway`, `groups_from_untrusted_parameters`, `ikev1_and_silence`, `cli_requires_opt_in` | Same cases as JavaScript |
 | `GradingTests` (6) | `grades`, `post_quantum_handshake_result`, `feature_checklist`, `mlkem_parameter_set`, `mixed_certificate_chain`, `verdicts` | Adds: draft Kyber only gives C; TLS 1.1 with classical only gives D; pure ML-KEM is `pq_kex` yes and `hybrid` no; a TLS 1.2 server with one non-forward-secret AES-128 suite is `forward_secrecy` partial and `sym256` no |
-| `LoopbackTests` (17) | `default_server`, `post_quantum_handshake`, `large_hello_faults`, `lossy_connection_is_not_blamed`, `one_failure_is_not_enough`, `certificate_is_judged_without_the_tls_library`, `lost_web_request_is_repeated`, `other_faults`, `http3_and_other_addresses`, `classical_only_server`, `tls12_only_server`, `tls13_only_server`, `legacy_server`, `smtp_starttls`, `smtp_without_starttls`, `not_tls`, `closed_port` | See below |
+| `LoopbackTests` (19) | `default_server`, `post_quantum_handshake`, `large_hello_faults`, `mail_servers_and_unknown_names_are_not_blamed`, `certificate_of_a_server_that_does_not_speak_http`, `lossy_connection_is_not_blamed`, `one_failure_is_not_enough`, `certificate_is_judged_without_the_tls_library`, `lost_web_request_is_repeated`, `other_faults`, `http3_and_other_addresses`, `classical_only_server`, `tls12_only_server`, `tls13_only_server`, `legacy_server`, `smtp_starttls`, `smtp_without_starttls`, `not_tls`, `closed_port` | See below |
 
 Differences that matter:
 
@@ -353,6 +381,21 @@ Differences that matter:
 
 These were run during development. They are not in the repository and do not run in CI, so
 treat them as evidence from one day, not as a standing guarantee.
+
+### For version 2.3.0
+
+| Check | Result |
+|---|---|
+| nginx 1.28, Apache 2.4.66, HAProxy 3.2, Postfix 3.10, Dovecot 2.4 (Ubuntu 26.04, OpenSSL 3.5.5) and Caddy, each with a classical-only group list, with TLSRef's list and with no list | The classical list gives no ML-KEM, TLSRef's list does, on all six. Without a list all but Postfix give ML-KEM. Both scanners agree on all 18 |
+| The same six, OpenSSH 10.2 and strongSwan 6.0.4 with exactly the settings `advice` prints | ML-KEM on all eight, verified by a completed exchange except on strongSwan |
+| The nginx setting on OpenSSL 1.1.1 | nginx refuses the configuration, hence the warning in the advice |
+| strongSwan 6.0.4 with ML-KEM: required, optional, and with a classical proposal beside it | Found **a bug in every version so far**: after three half-open connections strongSwan wants a cookie back, and the scanner sent it with a changed request, which does not count. ML-KEM then looked unsupported. Now 17 cookies in two scans, none refused |
+| Dovecot, and Caddy asked for a name it has no certificate for | Found **two false warnings in 2.2**: "Current browsers cannot connect" on a healthy mail server, and ML-KEM blamed for a missing certificate |
+| 392 SSH method names through both rating functions; ssh-audit's 8 recorded servers before and after | Same rating in both languages. Grades unchanged |
+| Wycheproof against the ML-KEM code of 2.2 | 342 of 2,041 failed: invalid keys were accepted. No effect on scan results, since the scanner makes its own keys |
+| 5 deliberately damaged inventories through `cbom_schema.py` | All 5 refused |
+| 17 deliberate defects in the new code (10 JavaScript, 7 Python) | 15 caught at first; two tests added; now all 17 |
+| Page in Chromium, 1100 and 390 pixels wide, light and dark | Advice and inventory download work, no script errors, no sideways scrolling |
 
 ### For version 2.2.0
 
@@ -397,12 +440,12 @@ treat them as evidence from one day, not as a standing guarantee.
   product that advertises ML-KEM and then fails the exchange was available.
 - **Faulty middleboxes.** The proxies imitate the failures described at tldr.fail. No real firewall with the
   problem was available.
-- **IKEv2 with real ML-KEM.** The fake gateway only announces it. The one real gateway tested
-  (strongSwan) had classical groups only.
+- **A completed IKEv2 ML-KEM exchange.** A real strongSwan 6 negotiates it (section 5), but the scanner stops there.
 - **SSH `mlkem768nistp256-sha256` against a real server.** It is implemented and checked only with our own code.
   `sntrup761` and `mlkem1024nistp384` are recognised but never completed.
 - **A complete QUIC handshake.** The scanner reads which group the server picks and stops there.
-- **STARTTLS other than SMTP.** IMAP, POP3 and the rest are implemented but have no test.
+- **STARTTLS other than SMTP.** IMAP, POP3 and the rest are implemented but have no test. Dovecot was scanned over
+  its direct TLS port.
 - **Post-quantum certificates from a public CA.** Real ML-DSA and SLH-DSA certificates made with OpenSSL were
   scanned in the lab, but none from a CA, and none in the automated tests.
 - **Certificate trust on a trusted chain.** The automated tests see only a self-signed
@@ -430,8 +473,9 @@ treat them as evidence from one day, not as a standing guarantee.
 - The JavaScript post-quantum group test skips any group the local TLS library cannot serve, and
   skips entirely if there are none. On a Node build with OpenSSL older than 3.5 it would pass
   while testing nothing. The Python test has the same property. Check for "skipped 0" in the output.
-- The repository holds 27 of NIST's 180 ML-KEM cases. The full set passed once by hand; a later
-  regression in a case outside the 27 would not be caught.
+- The repository holds 27 of NIST's 180 ML-KEM cases. CI also runs Wycheproof's, but only when it can download them.
+- Fake servers hide real behaviour. The IKEv2 cookie bug was invisible to every test until a real strongSwan with
+  ML-KEM was scanned. The settings check of 2.3 runs by hand, not in CI.
 - The command-line deny-list assertion in the JavaScript suite used to pass no matter what the
   program printed. It was found while writing this report and replaced with a real check
   (temporary deny file, exit code 2, message "on the deny list").
@@ -441,6 +485,18 @@ treat them as evidence from one day, not as a standing guarantee.
 ---
 
 ## 8. Which checks were considered, chosen and rejected
+
+### Other projects (version 2.3)
+
+| Project | Used | Why, and what was left out |
+|---|---|---|
+| [ssh-audit](https://github.com/jtesta/ssh-audit) | Its ratings, generated into `src/ssh-ratings.js` and `python/qguard/sshratings.py` by `tools/ssh_ratings.py` | Found weak methods we rated as fine. Left out: ratings about trust or novelty, and SHA-1 or RIPEMD inside HMAC, which is not broken |
+| [CycloneDX](https://github.com/CycloneDX/specification) | Format of the inventory | A standard others can read. Version 1.6 is the first that covers cryptography; it has no type for QUIC, so HTTP/3 is listed as "other" |
+| [Wycheproof](https://github.com/C2SP/wycheproof) | Test vectors in CI | Found the missing key checks |
+| [TLSRef](https://github.com/tlsref) | Its recommended groups | Its files are under MPL 2.0, so the settings are written here and none of its code or data is copied |
+| [pqcscan](https://github.com/anvilsecure/pqcscan) | Nothing | Reading its source showed no TLS group that qguard lacks, and five that it lacks itself. It was not run |
+
+### Checks
 
 For version 2.2 the scanner was first compared with the truth: 26 real local servers whose settings were known,
 and Chromium as the reference for what a browser gets. Every wrong or missing answer became a candidate. A
@@ -472,7 +528,7 @@ candidate was kept only if it:
 
 | Candidate | Why not |
 |---|---|
-| Sending malformed ML-KEM keys (the FIPS 203 input check) | Looks like an attack, finds only a conformance bug, and every library tried refused them correctly |
+| Sending malformed ML-KEM keys to servers (the FIPS 203 input check) | Looks like an attack, finds only a conformance bug, and every library tried refused them correctly |
 | Offering ML-KEM without its key share | Tells nothing that the preference test does not already tell |
 | Resumption without a new key exchange, 0-RTT | Depends on what the client chooses; browsers do a fresh exchange on resumption |
 | Checking the TLS Finished message and certificate signature | Decrypting the server's reply already proves that both sides have the same secret |

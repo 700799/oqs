@@ -13,7 +13,7 @@ import * as quicprobe from './quicprobe.js';
 import { MODERN_GROUPS, canHandshake, fetchCertificates, isPostQuantumHandshake } from './tls13.js';
 import { hex } from './bytes.js';
 
-export const VERSION = '2.2.0';
+export const VERSION = '2.3.0';
 const ALL_GROUPS = [...registry.GROUPS.keys()];
 const isPq = (g) => registry.PQ_KINDS.includes(registry.groupKind(g));
 const PQ_GROUPS = ALL_GROUPS.filter(isPq);
@@ -176,6 +176,7 @@ export class Scanner {
     // Mail servers throttle bursts of connections; go easier on them.
     this.slots = proto in starttls.PROTOCOLS ? 2 : Math.min(net.maxParallel ?? 4, 4);
     this.waiting = [];
+    this.alpn = ['h2', 'http/1.1'];    // emptied when the server turns out not to speak HTTP
     this.publicKeys = [];    // every ephemeral Diffie-Hellman value the server sent, to spot reuse
     this.prelude = proto in starttls.PROTOCOLS
       ? async (stream) => { this.banner = (await starttls.upgrade(stream, proto)) || this.banner; } : null;
@@ -335,7 +336,15 @@ export class Scanner {
   async exchange(options) {
     // A silent server is tried several times, so do not wait the full time on each.
     const timeoutMs = Math.min(this.timeoutMs, 5000);
-    const got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs, prelude: this.prelude, ...options }));
+    const { alpn } = this;
+    let got;
+    try {
+      got = await this.limited(() => fetchCertificates(this.net, this.address, this.port, this.host, { timeoutMs, prelude: this.prelude, alpn, ...options }));
+    } catch (err) {
+      if (!alpn.length || err.alert !== 'no_application_protocol') throw err;
+      this.alpn = [];                     // a mail server, for example; its own clients do not ask for HTTP
+      return this.exchange(options);
+    }
     if (!got) throw Object.assign(new Error('connection budget spent'), { unknown: true });
     if (got.serverPublic) this.publicKeys.push(hex(got.serverPublic));
     return got;
@@ -373,7 +382,16 @@ export class Scanner {
       const again = await attempt(split) ?? await attempt(split);
       return again && !again.err?.unknown ? facts(again, 'ok') : facts(joined, again || joined.err?.unknown ? null : 'split');
     }
+    const refusal = last;
     const small = await attempt({ small: true }) ?? await attempt({ small: true });
+    const askedAgain = small?.got?.version === 'TLSv1.3' && !small.got.certs.length;
+    if (askedAgain && refusal.alert) {
+      // The easier hello was only asked to try again with another group, so it proves little:
+      // a server without a certificate for this name gets that far and then refuses everyone.
+      const control = await this.exchange({ groups: [0x001d, 0x0017] }).then(() => null, (err) => err);
+      if (control?.unknown) return facts({ err: control }, null);
+      if (control?.alert === refusal.alert) return facts({ err: refusal }, 'ok');
+    }
     return facts(small, small ? 'size' : null);
   }
 

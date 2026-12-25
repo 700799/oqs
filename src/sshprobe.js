@@ -8,6 +8,7 @@
 
 import { Reader, Stream, ascii, concat, latin1, random, u32, vec } from './bytes.js';
 import * as mlkem from './mlkem.js';
+import { PSEUDO, WEAK } from './ssh-ratings.js';
 
 // OpenSSH 10 client preference order: the first entry the server also lists wins.
 export const CLIENT_KEX_ORDER = [
@@ -23,8 +24,9 @@ const KEX_NOTES = {
   'mlkem1024nistp384-sha384': 'P-384 + ML-KEM-1024',
   'sntrup761x25519-sha512': 'X25519 + Streamlined NTRU Prime; OpenSSH 9.0-9.9 default',
   'sntrup761x25519-sha512@openssh.com': 'X25519 + Streamlined NTRU Prime (older name)',
+  'sntrup4591761x25519-sha512@tinyssh.org': 'X25519 + an early NTRU Prime version, since withdrawn',
 };
-const PSEUDO = ['ext-info-s', 'ext-info-c', 'kex-strict-s-v00@openssh.com', 'kex-strict-c-v00@openssh.com'];
+const STRICT_KEX = ['kex-strict-s-v00@openssh.com', 'kex-strict-s'];
 const PQ_TOKENS = ['mlkem', 'sntrup', 'kyber', 'frodo', 'ntruprime', 'bike', 'hqc'];
 const PQ_SIG_TOKENS = ['mldsa', 'ml-dsa', 'dilithium', 'falcon', 'sphincs', 'slh-dsa', 'slhdsa', 'mayo'];
 const has = (text, tokens) => tokens.some((t) => text.includes(t));
@@ -34,28 +36,28 @@ export function classifyKex(name) {
   if (!has(low, PQ_TOKENS)) return 'classical';
   return has(low, ['x25519', 'nistp', 'ecdh', 'p256', 'p384', 'p521']) ? 'pq-hybrid' : 'pq';
 }
+/** ssh-audit's rating as a word or two, or ''. Vendors append @domain; Kerberos methods (gss-...) a hash. */
+function rating(kind, name) {
+  const low = name.toLowerCase(), names = [name, low, low.split('@')[0], name.slice(0, Math.max(0, name.lastIndexOf('-'))) + '-*'];
+  return WEAK[kind][names.find((n) => Object.hasOwn(WEAK[kind], n))] ?? '';
+}
 export function kexWeak(name) {
   const low = name.toLowerCase();
-  return low.endsWith('-sha1') ? 'SHA-1' + (low.includes('group1-') ? ' and 1024-bit DH' : '') : '';
+  const fallback = low.endsWith('-sha1') ? 'SHA-1' + (low.includes('group1-') ? ' and 1024-bit DH' : '') : /nistp(192|224)$/.test(low) ? 'small curve' : '';
+  return rating('kex', name) || fallback;
 }
 export const classifyHostKey = (name) => (has(name.toLowerCase(), PQ_SIG_TOKENS) ? 'pq' : 'classical');
-export const hostKeyWeak = (name) => ({ 'ssh-dss': 'DSA', 'ssh-rsa': 'RSA with SHA-1' })[name.toLowerCase()] ?? '';
+export const hostKeyWeak = (name) => rating('key', name);
 
 export function cipherInfo(name) {
   const low = name.toLowerCase();
+  const weak = /arcfour|rc4/.test(low) ? 'RC4' : low.includes('3des') ? '3DES'
+    : rating('enc', name) || (low.split('@')[0].endsWith('-cbc') ? 'CBC mode' : '');
   let bits = low.includes('256') || low.includes('chacha20') ? 256 : low.includes('192') ? 192 : low.includes('128') ? 128 : 0;
-  let weak = '';
-  if (low === 'none') weak = 'no encryption';
-  else if (low.includes('arcfour') || low.includes('rc4')) { weak = 'RC4'; bits ||= 128; }
-  else if (low.includes('3des')) { weak = '3DES'; bits = 112; }
-  else if (/^(blowfish|cast128|des-)/.test(low)) { weak = 'legacy cipher'; bits ||= 64; }
-  else if (low.endsWith('-cbc') || low === 'rijndael-cbc@lysator.liu.se') weak = 'CBC mode';
+  bits = { '3DES': 112, DES: 56 }[weak] || bits || (['RC4', 'Blowfish', 'IDEA'].includes(weak) ? 128 : 0);
   return { name, key_bits: bits, quantum_bits: Math.floor(bits / 2), weak };
 }
-export function macWeak(name) {
-  const low = name.toLowerCase();
-  return low.includes('md5') ? 'MD5' : low === 'none' ? 'no integrity' : '';
-}
+export const macWeak = (name) => rating('mac', name) || (name.toLowerCase().includes('md5') ? 'MD5' : '');
 
 /** Servers may send free-text lines before the 'SSH-' identification. */
 async function readBanner(stream) {
@@ -198,7 +200,7 @@ export async function probe(net, address, port, timeoutMs = 8000) {
   // Either direction can use its own list; a weak entry in one is enough to matter.
   const both = (a, b) => [...a, ...b.filter((x) => !a.includes(x))];
   const names = lists.kex.filter((k) => !PSEUDO.includes(k));
-  info.strict_kex = lists.kex.includes('kex-strict-s-v00@openssh.com');
+  info.strict_kex = STRICT_KEX.some((k) => lists.kex.includes(k));
   info.kex = names.map((k) => ({ name: k, kind: classifyKex(k), note: KEX_NOTES[k] ?? '', weak: kexWeak(k) }));
   info.host_keys = lists.host_keys.map((k) => ({ name: k, kind: classifyHostKey(k), weak: hostKeyWeak(k) }));
   info.ciphers = both(lists.enc_s2c, lists.enc_c2s).map(cipherInfo);

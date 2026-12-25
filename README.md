@@ -158,6 +158,11 @@ disconnects. Post-quantum hybrids recognised: `mlkem768x25519-sha256`,
 the client's order decides, so the report shows what a current OpenSSH client
 would negotiate. No login is attempted.
 
+Weak SSH methods are rated with the data of
+[ssh-audit](https://github.com/jtesta/ssh-audit), also under their Kerberos
+(`gss-...`) and vendor names. Only ratings that hold against today's computers
+are used; its warnings about, say, unproven ciphers are not.
+
 ### IKEv2 (IPsec)
 
 About 15 UDP packets, all unauthenticated IKE_SA_INIT requests:
@@ -188,6 +193,10 @@ package uses ML-KEM from the `cryptography` library and skips verification on
 versions that lack it. This ML-KEM code is not constant-time, which is
 acceptable here only because every key is made for one scan of a public server
 and then discarded; do not reuse it to protect real secrets.
+
+Keys that FIPS 203 calls invalid are refused. The code also passes the 2,041
+applicable tests of [Wycheproof](https://github.com/C2SP/wycheproof)
+(`node tools/wycheproof.mjs`, part of CI).
 
 IKEv2 is different: ML-KEM there is detected from the gateway's answer but not
 completed, because finishing it needs the encrypted follow-up exchange.
@@ -253,6 +262,26 @@ CNSA 2.0 (ML-KEM-1024 preferred, with AES-256 and SHA-384). Pure ML-KEM without
 a hybrid is noted but not penalised, because CNSA 2.0 permits it. Each
 certificate the server sends is listed as post-quantum or classical.
 
+### How to fix it
+
+When clients get no post-quantum key exchange, the report adds the setting that
+turns it on, for the server software the scan recognised, or for the usual ones.
+The groups follow [TLSRef](https://tlsref.org), the successor of Mozilla's TLS
+guide. Every setting was tried on the real server: nginx, Apache, HAProxy,
+Caddy, Postfix, Dovecot, OpenSSH and strongSwan. In JSON it is
+`assessment.advice`.
+
+### Crypto inventory (CBOM)
+
+```sh
+node bin/qguard.mjs example.com --cbom inventory.cdx.json     # or: qguard example.com --cbom ...
+```
+
+writes the protocols, algorithms, keys and certificates found as a
+[CycloneDX](https://cyclonedx.org/capabilities/cbom/) 1.6 cryptographic bill of
+materials, with each algorithm's NIST quantum security level, for tools that
+read that format. The page has a download button for the same file.
+
 ### Notebook
 
 `notebooks/qguard_tour.ipynb` walks through every component: a scan with the
@@ -270,8 +299,9 @@ with its abuse controls. Open it from a checkout with Jupyter; it needs
 * The certificate chain is read over TLS 1.3 with X25519 or P-256, or from the
   TLS 1.2 handshake; a TLS 1.3-only server that accepts neither group shows no
   certificate.
-* Scanning the same IPsec gateway twice within a minute can give an incomplete
-  second answer, because gateways throttle unfinished handshakes.
+* A scan leaves up to four unfinished handshakes on an IPsec gateway. strongSwan
+  ignores an address that has five, so wait half a minute before scanning the
+  same gateway again.
 * Many networks block outbound port 25; use port 587 for `smtp://` targets.
 * With a connection cap (Cloudflare), the TLS 1.2 curve list can be partial and
   extra ML-KEM groups may stay unverified. The main group is always checked.
@@ -291,6 +321,7 @@ node bin/qguard.mjs -f targets.txt -o public/data/results.json
 node bin/qguard.mjs --help
 npm test                                                  # loopback servers only
 python3 tools/parity.py | node tools/parity.mjs           # both graders on random results
+node tools/wycheproof.mjs                                 # downloads pinned test vectors
 ```
 
 `TESTING.md` explains every test, which checks were considered, and why some
@@ -334,6 +365,8 @@ src/starttls.js        SMTP/IMAP/POP3/FTP/LDAP upgrade preambles
 src/sshprobe.js        SSH algorithm lists and ML-KEM key exchange
 src/ikeprobe.js        IKEv2 IKE_SA_INIT prober
 src/assess.js          grading, findings and the feature checklist
+src/advice.js          settings that turn ML-KEM on, per server software
+src/ssh-ratings.js     weak SSH methods, generated from ssh-audit's data
 src/registry.js        groups, cipher suites, OIDs
 src/webapi.js          /api/scan logic and bot controls
 src/captcha.js         built-in image CAPTCHA
@@ -343,13 +376,24 @@ src/worker.js          Cloudflare Worker entry point (wrangler.toml)
 api/scan.js            Vercel function (vercel.json)
 bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
-public/                the page
+public/                the page; public/cbom.js writes the CycloneDX inventory
 python/                the qguard package for PyPI (command line and library)
-tools/                 checks that the two graders agree
+tools/                 checks (graders agree, Wycheproof, CycloneDX schema) and the SSH ratings generator
 targets.txt            hosts scanned on every GitLab run
 denylist.txt           hosts never scanned
 .gitlab-ci.yml         test + pages jobs
 ```
+
+## Credits
+
+* [ssh-audit](https://github.com/jtesta/ssh-audit) (MIT): the SSH ratings, with
+  its licence text in the two generated files.
+* [Wycheproof](https://github.com/C2SP/wycheproof) (Apache 2.0): test vectors,
+  downloaded when the check runs and not stored here.
+* [CycloneDX](https://github.com/CycloneDX/specification) (Apache 2.0): the
+  inventory format; its schema is downloaded when the check runs.
+* [TLSRef](https://github.com/tlsref) (MPL 2.0): the recommended groups. The
+  settings are our own and no TLSRef code or data is included.
 
 ## Licence
 

@@ -12,6 +12,7 @@ qguard example.com other.org:8443
 qguard --protocols tls,starttls,ssh,ike ssh://host ike://vpn-host smtp://mx-host:587
 qguard example.com --json            # full report
 qguard -f targets.txt -o report.json
+qguard example.com --cbom inventory.cdx.json   # CycloneDX 1.6 crypto inventory
 ```
 
 ```
@@ -54,6 +55,13 @@ for feature in result["assessment"]["features"]:
   real key exchange and the host key's signature. One connection, no login.
 * **IKEv2:** ML-KEM as an additional key exchange (RFC 9370), post-quantum
   preshared keys (RFC 8784), accepted groups, weak options.
+* **How to fix it:** when ML-KEM is missing, `assessment["advice"]` holds the
+  setting that turns it on in nginx, Apache, HAProxy, Caddy, Postfix, Dovecot,
+  OpenSSH or strongSwan. Each was tried on the real server. The groups follow
+  [TLSRef](https://tlsref.org).
+* **Crypto inventory:** `--cbom FILE`, or `qguard.cbom.cbom({"results": [result]})`, lists
+  protocols, algorithms with their NIST quantum security level, and certificates
+  as a CycloneDX bill of materials.
 * A grade from A+ to F, findings, and a checklist of quantum-safe features with
   a plain-language note on what each one does.
 
@@ -69,4 +77,6 @@ JavaScript; this package is the command line scanner and library.
 
 ## Licence
 
-MIT.
+MIT. The ratings of weak SSH methods come from
+[ssh-audit](https://github.com/jtesta/ssh-audit), also MIT; its notice is in
+`qguard/sshratings.py`.

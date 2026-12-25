@@ -164,7 +164,10 @@ export async function faultyProxy(port, fault) {
     const id = hello.toString('latin1');
     return !seen.has(id) && Boolean(seen.add(id));
   };
+  const ALERT = (code) => Buffer.from([0x15, 3, 3, 0, 2, 2, code]);
   const damage = (record) => {
+    // Without a certificate for the name, only the request for another key share still goes out.
+    if (fault === 'no-name' && !record.subarray(11, 15).equals(Buffer.from([0xcf, 0x21, 0xad, 0x74]))) return ALERT(80);
     if (record[0] !== 0x16 || record[5] !== 2) return record;
     if (fault === 'bad-kem' && record.readUInt16BE(3) > 1000) record[500] ^= 1;
     if (fault === 'no-marker' && record.subarray(35, 42).toString() === 'DOWNGRD') record.fill(7, 35, 43);
@@ -181,6 +184,7 @@ export async function faultyProxy(port, fault) {
       hello = Buffer.concat([hello, chunk]);
       if (!whole(hello)) return void (fault === 'reads-once' && client.destroy());
       if (refuse(hello)) return void client.destroy();
+      if (fault === 'not-http' && hello.includes('http/1.1')) return void client.end(ALERT(120));
       upstream = net.connect(port, '127.0.0.1');
       upstream.on('error', () => client.destroy());
       upstream.on('close', () => client.end());
@@ -226,7 +230,9 @@ export async function quicServer(port, group, mode = null) {
  * Minimal IKEv2 responder with a fixed policy, written independently of the
  * scanner's own parser so the two check each other.
  */
-export async function ikeServer({ groups = [31, 14], addke = [], encr = [20], version = 0x20, ppk = false } = {}) {
+export async function ikeServer({ groups = [31, 14], addke = [], encr = [20], version = 0x20, ppk = false, guarded = false } = {}) {
+  // guarded: treat half-open connections as strongSwan does (from the third on ask for a cookie, from the fifth on say nothing).
+  const count = { halfOpen: 0, cookies: 0 };
   const sock = dgram.createSocket('udp4');
   const payloads = (first, buf) => {
     const out = [];
@@ -260,6 +266,9 @@ export async function ikeServer({ groups = [31, 14], addke = [], encr = [20], ve
     const send = (chain) => sock.send(build(spi, chain), peer.port, peer.address);
     if (version !== 0x20) return send([notify(5)]);
     const parts = payloads(msg[16], msg.subarray(28));
+    if (guarded && count.halfOpen >= 5) return;
+    const cookie = crypto.createHash('sha256').update(spi).update(parts.find(([t]) => t === 40)[1]).digest();
+    if (guarded && count.halfOpen >= 3 && !(parts[0][0] === 41 && parts[0][1].subarray(4).equals(cookie))) { count.cookies++; return send([notify(16390, cookie)]); }
     const sa = parts.find(([t]) => t === 33)[1], ke = parts.find(([t]) => t === 34)[1];
     for (let pos = 0; pos < sa.length;) {
       const len = sa.readUInt16BE(pos + 2), list = transforms(sa.subarray(pos, pos + len));
@@ -269,6 +278,7 @@ export async function ikeServer({ groups = [31, 14], addke = [], encr = [20], ve
       const offersAdd = list.filter(([t]) => t === 6), add = pick(6, addke);
       if (!e || !g || (offersAdd.length && !add)) continue;
       if (ke.readUInt16BE(0) !== g[1]) { const want = Buffer.alloc(2); want.writeUInt16BE(g[1]); return send([notify(17, want)]); }
+      count.halfOpen++;
       const chosen = [e, prf, ...(integ && e[1] !== 20 ? [integ] : []), g, ...(add ? [add] : [])];
       const body = Buffer.concat(chosen.map(([t, id, attrs], i) => { const h = Buffer.alloc(8); h[0] = i === chosen.length - 1 ? 0 : 3; h.writeUInt16BE(8 + attrs.length, 2); h[4] = t; h.writeUInt16BE(id, 6); return Buffer.concat([h, attrs]); }));
       const prop = Buffer.alloc(8);
@@ -280,5 +290,5 @@ export async function ikeServer({ groups = [31, 14], addke = [], encr = [20], ve
     return send([notify(14)]);
   });
   await new Promise((resolve) => sock.bind(0, '127.0.0.1', resolve));
-  return { port: sock.address().port, close: () => new Promise((r) => sock.close(r)) };
+  return { port: sock.address().port, count, close: () => new Promise((r) => sock.close(r)) };
 }

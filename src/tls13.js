@@ -100,13 +100,13 @@ async function keyShares(groups) {
   return shares;
 }
 
-function clientHello(host, groups, shares, modern) {
+function clientHello(host, groups, shares, modern, alpn) {
   const exts = [];
   if (host && !isIp(host)) exts.push(sniExt(host));
   exts.push(ext(10, vec(concat(...groups.map(u16)), 2)));
   if (modern) exts.push(ext(11, vec(Uint8Array.of(0), 1)), ext(23, new Uint8Array(0)), ext(0xff01, Uint8Array.of(0)));
   exts.push(sigAlgsExt(modern ? MODERN_SIGNATURES : undefined));
-  exts.push(alpnExt(['h2', 'http/1.1']));
+  if (alpn?.length) exts.push(alpnExt(alpn));
   exts.push(ext(43, vec(concat(u16(0x0304), modern ? u16(0x0303) : new Uint8Array(0)), 1)));
   exts.push(ext(45, vec(Uint8Array.of(1), 1)));
   exts.push(ext(51, vec(concat(...groups.filter((g) => shares[g]).map((g) => concat(u16(g), vec(shares[g].pub, 2)))), 2)));
@@ -129,10 +129,10 @@ const failure = (message, facts = {}) => Object.assign(new Error(message), facts
  * two pieces, as happens on real networks because it does not fit one packet.
  */
 export async function fetchCertificates(net, address, port, host, { timeoutMs = 8000, prelude = null, groups = [X25519, P256],
-  modern = false, small = false, split = false } = {}) {
+  modern = false, small = false, split = false, alpn = ['h2', 'http/1.1'] } = {}) {
   if (modern) groups = MODERN_GROUPS;
   const shares = await keyShares(!modern ? groups : small ? [X25519] : MODERN_SHARES);
-  const hello = clientHello(host, groups, shares, modern);
+  const hello = clientHello(host, groups, shares, modern, alpn);
   const stream = new Stream(await net.connect(address, port, timeoutMs), timeoutMs);
   try {
     if (prelude) await prelude(stream);

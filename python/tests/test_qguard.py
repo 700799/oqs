@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -17,9 +18,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, x25519
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from qguard import assess, certinfo, quicprobe, registry, tls13, tlsprobe
+from qguard import __version__, advice, assess, certinfo, quicprobe, registry, tls13, tlsprobe
 from qguard import scan as scan_module
 from qguard.__main__ import main
+from qguard.cbom import cbom
 from qguard.scan import Scanner, denied, fingerprint_stack, is_public_address, parse_target, target_key
 
 HAVE_MLKEM = ssl.OPENSSL_VERSION_INFO >= (3, 5)
@@ -103,6 +105,8 @@ class FaultyProxy:
     bad-kem      damages the server's ML-KEM ciphertext
     no-marker    erases the TLS 1.3 downgrade marker
     reuse        always presents the same X25519 key in TLS 1.2
+    not-http     refuses the web's ALPN names, as Dovecot does
+    no-name      has no certificate: only a request for another key share still goes out, as with Go
     """
 
     def __init__(self, port, fault):
@@ -140,6 +144,8 @@ class FaultyProxy:
 
     def _damage(self, record):
         record = bytearray(record)
+        if self.fault == "no-name" and record[11:15] != b"\xcf\x21\xad\x74":
+            return b"\x15\x03\x03\x00\x02\x02\x50"
         if record[0] != 0x16 or record[5] != 2:
             return record
         if self.fault == "bad-kem" and struct.unpack("!H", record[3:5])[0] > 1000:
@@ -173,6 +179,9 @@ class FaultyProxy:
                     if not chunk or (self.fault == "reads-once" and not self._whole(hello)):
                         return
                 if self._refuse(hello):
+                    return
+                if self.fault == "not-http" and b"http/1.1" in hello:
+                    client.sendall(b"\x15\x03\x03\x00\x02\x02\x78")
                     return
                 with socket.create_connection(("127.0.0.1", self.target)) as server:
                     server.sendall(hello)
@@ -521,6 +530,28 @@ class SSHTests(unittest.TestCase):
         self.assertEqual(r["assessment"]["grade"], "F")
         self.assertEqual(r["assessment"]["verdict"], "Insecure today")
 
+    def test_weak_methods_under_other_names(self):
+        mechanism = "toWM5Slw5Ew8Mqkay+al2g=="
+        for name, weak in (("gss-group1-sha1-" + mechanism, "SHA-1 and 1024-bit DH"), ("gss-gex-sha1-" + mechanism, "SHA-1"),
+                           ("diffie-hellman-group1-sha256", "1024-bit DH"), ("ecdh-sha2-1.2.840.10045.3.1.1", "small curve"),
+                           ("ecdh-sha2-nistp192", "small curve"), ("Diffie-Hellman-Group14-SHA1", "SHA-1"),
+                           ("gss-group14-sha256-" + mechanism, ""), ("gss-curve25519-sha256-" + mechanism, ""),
+                           ("ecdh-sha2-nistp256", ""), ("curve25519-sha256", "")):
+            r = FakeSSH("SSH-2.0-OpenSSH_8.7", kex=["curve25519-sha256", name]).scan()
+            self.assertEqual((r["ssh"]["kex"][-1]["weak"], r["assessment"]["grade"]), (weak, "D" if weak else "C"), name)
+        r = FakeSSH("SSH-2.0-x", kex=["curve25519-sha256"], host_keys=["ssh-ed25519", "ssh-rsa-cert-v01@openssh.com", "null"],
+                    ciphers=["aes256-ctr", "idea-cbc", "des-cbc@ssh.com", "seed-cbc@ssh.com", "serpent256-ctr"],
+                    macs=["hmac-sha1", "hmac-ripemd160", "md5"]).scan()
+        self.assertEqual([k["weak"] for k in r["ssh"]["host_keys"]], ["", "RSA with SHA-1", ""])
+        self.assertEqual([(c["weak"], c["key_bits"]) for c in r["ssh"]["ciphers"]],
+                         [("", 256), ("IDEA", 128), ("DES", 56), ("CBC mode", 0), ("", 256)])
+        self.assertEqual([m["weak"] for m in r["ssh"]["macs"]], ["", "", "no integrity"])     # HMAC survives collisions
+
+    def test_extension_signals_are_not_methods(self):
+        r = FakeSSH("SSH-2.0-dropbear_2025.88", kex=["curve25519-sha256", "kexguess2@matt.ucc.asn.au", "ext-info-s",
+                                                     "kex-strict-s"]).scan()
+        self.assertEqual(([k["name"] for k in r["ssh"]["kex"]], r["ssh"]["strict_kex"]), (["curve25519-sha256"], True))
+
     @unittest.skipUnless(tls13.SUPPORTED, "needs ML-KEM in cryptography")
     def test_real_key_exchange(self):
         kex = ["mlkem768x25519-sha256", "curve25519-sha256"]
@@ -561,9 +592,11 @@ class SSHTests(unittest.TestCase):
 
 class FakeIKE:
     """Minimal IKEv2 responder with a fixed policy, written independently of the
-    scanner's own parser so the two check each other."""
+    scanner's own parser so the two check each other. guarded: treat half-open connections as
+    strongSwan does (from the third on ask for a cookie, from the fifth on say nothing)."""
 
-    def __init__(self, groups=(31, 14), addke=(), encr=(20,), version=0x20, ppk=False):
+    def __init__(self, groups=(31, 14), addke=(), encr=(20,), version=0x20, ppk=False, guarded=False):
+        self.guarded, self.half_open, self.cookies = guarded, 0, 0
         self.groups, self.addke, self.encr, self.version, self.ppk = groups, addke, encr, version, ppk
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
@@ -630,6 +663,13 @@ class FakeIKE:
                 self.sock.sendto(self._reply(data, [notify(5)]), peer)
                 continue
             payloads = self._payloads(data)
+            if self.guarded and self.half_open >= 5:
+                continue
+            cookie = hashlib.sha256(data[:8] + payloads[40]).digest()
+            if self.guarded and self.half_open >= 3 and payloads.get(41, b"")[4:] != cookie:
+                self.cookies += 1
+                self.sock.sendto(self._reply(data, [notify(16390, cookie)]), peer)
+                continue
             number, chosen = self._choose(self._proposals(payloads[33]))
             ke_group = struct.unpack("!H", payloads[34][:2])[0]
             if chosen is None:
@@ -637,6 +677,7 @@ class FakeIKE:
             elif ke_group != next(t[1] for t in chosen if t[0] == 4):
                 chain = [notify(17, struct.pack("!H", next(t[1] for t in chosen if t[0] == 4)))]
             else:
+                self.half_open += 1
                 transforms = b""
                 for index, (ttype, tid, keylen) in enumerate(chosen):
                     attrs = struct.pack("!HH", 0x800E, keylen) if keylen else b""
@@ -676,6 +717,14 @@ class IKETests(unittest.TestCase):
         self.assertEqual({f["id"]: f["status"] for f in a["features"]},
                          {"ike_addke": "yes", "ike_intermediate": "yes", "ike_ppk": "yes", "sym256": "yes"})
 
+    def test_gateway_that_wants_its_cookie_back(self):
+        gateway = FakeIKE(groups=(31, 14), addke=(35, 36, 37), encr=(20, 3), guarded=True)
+        r = gateway.scan()
+        self.assertEqual(self.names(r["ike"]["groups"]), ["curve25519", "modp2048"])
+        self.assertEqual(self.names(r["ike"]["mlkem"]), ["ml-kem-768", "ml-kem-1024", "ml-kem-512"])
+        self.assertTrue(r["ike"]["accepts_3des"])
+        self.assertEqual((gateway.half_open, gateway.cookies), (4, 1))
+
     def test_classical_gateway(self):
         r = FakeIKE(groups=(19, 14)).scan()
         self.assertEqual(self.names(r["ike"]["groups"]), ["ecp256", "modp2048"])   # needs the INVALID_KE retry
@@ -708,6 +757,48 @@ class IKETests(unittest.TestCase):
     def test_cli_requires_opt_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(main(["ssh://a.example", "ike://b.example", "-o", os.path.join(tmp, "r.json")]), 2)
+
+
+class InventoryTests(unittest.TestCase):
+    """tools/cbom_schema.py checks the documents against the official CycloneDX schema."""
+
+    def test_tls_result(self):
+        result = dict(fake_result([0x11EC, 0x001D], 0x11EC, suites12=(0xC030, 0x000A)),
+                      target="x.example", status="ok", scanned_at="2026-06-01T00:00:00+00:00")
+        result["tls12"].update(version="TLS 1.2", curves=["x25519"])
+        result["certificate"]["chain"][0].update(subject_cn="x", subject="CN=x", issuer="CN=ca", sha256="ab" * 32,
+                                                 not_before="2026-01-01T00:00:00+00:00")
+        result["assessment"] = assess.assess(result)
+        report = {"generated_at": "2026-06-01T00:00:00+00:00", "scanner_version": "1",
+                  "results": [result, dict(result, target="y.example:8443"), {"target": "lost.example", "status": "error"}]}
+        doc = cbom(report)
+        parts = {c["bom-ref"]: c for c in doc["components"]}
+        level = {c["name"]: c["cryptoProperties"]["algorithmProperties"].get("nistQuantumSecurityLevel")
+                 for c in doc["components"] if c["cryptoProperties"]["assetType"] == "algorithm"}
+        self.assertEqual((doc["specVersion"], [s["name"] for s in doc["services"]]), ("1.6", ["x.example", "y.example:8443"]))
+        self.assertEqual([level[n] for n in ("X25519MLKEM768", "x25519", "AES-256-GCM", "3DES-CBC", "SHA-384")], [3, 0, 5, 0, 4])
+        self.assertEqual(parts["algorithm/block-cipher/3DES-CBC"]["properties"], [{"name": "qguard:weak", "value": "DES/3DES"}])
+        self.assertEqual(sum(ref.startswith("certificate/") for ref in parts), 1)          # shared by both services
+        self.assertEqual(cbom({"results": [result]})["metadata"]["tools"]["components"][0]["version"], __version__)
+        defined = set(parts) | {s["bom-ref"] for s in doc["services"]}
+        self.assertEqual(len(defined), len(doc["components"]) + len(doc["services"]))
+        self.assertEqual(len({d["ref"] for d in doc["dependencies"]}), len(doc["dependencies"]))
+        for entry in doc["dependencies"]:
+            self.assertLessEqual({entry["ref"], *entry["dependsOn"]}, defined)
+
+    def test_command_line_writes_ssh_inventory(self):
+        server = FakeSSH("SSH-2.0-x", kex=["mlkem768x25519-sha256", "sntrup761x25519-sha512", "diffie-hellman-group14-sha1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "new", "inventory.cdx.json")
+            code = main(["ssh://127.0.0.1:%d" % server.port, "--protocols", "ssh", "--any-port", "--allow-private", "--cbom", path])
+            with open(path) as handle:
+                doc = json.load(handle)
+        self.assertEqual((code, doc["bomFormat"], len(doc["services"])), (0, "CycloneDX", 1))
+        found = {c["name"]: c for c in doc["components"]}
+        algorithm = lambda name: found[name]["cryptoProperties"]["algorithmProperties"]  # noqa: E731
+        self.assertEqual(algorithm("mlkem768x25519-sha256")["nistQuantumSecurityLevel"], 3)
+        self.assertNotIn("nistQuantumSecurityLevel", algorithm("sntrup761x25519-sha512"))       # NIST never rated it
+        self.assertEqual(found["diffie-hellman-group14-sha1"]["properties"], [{"name": "qguard:weak", "value": "SHA-1"}])
 
 
 class GradingTests(unittest.TestCase):
@@ -801,6 +892,53 @@ class GradingTests(unittest.TestCase):
         c = assess.assess(fake_result(groups=(0x001D,), default=0x001D))
         self.assertEqual(c["verdict"], "Not quantum-safe")
         self.assertEqual(c["findings"][0]["severity"], "bad")
+
+
+class AdviceTests(unittest.TestCase):
+    """Each setting was tried on the real server; TESTING.md says how."""
+
+    @staticmethod
+    def advise(groups=(0x001D,), default=0x001D, protocols=("TLS 1.2", "TLS 1.3"), stack=None, **facts):
+        result = dict(fake_result(groups, default, protocols), **facts)
+        if stack is not None:
+            result["http"] = {"status": 200, "stack": stack}
+        found = assess.assess(result)["advice"]
+        return found and (found["text"], [s["software"] for s in found["settings"]], found["source"])
+
+    def test_only_when_ml_kem_is_missing(self):
+        self.assertIsNone(self.advise([0x11EC, 0x001D], 0x11EC))
+        self.assertIsNotNone(self.advise([0x11EC, 0x001D], 0x001D))           # offered, but browsers do not get it
+        self.assertIsNotNone(self.advise([0x6399, 0x001D], 0x6399))           # draft Kyber only
+        cut_off = dict(version=None, group=None, kind=None, large_hello="ok", error="alert: handshake_failure")
+        self.assertIsNone(self.advise([0x11EC], 0x11EC, modern_client=cut_off))   # another problem; its finding explains it
+
+    def test_settings_fit_the_server(self):
+        software = lambda **facts: self.advise(**facts)[1]  # noqa: E731
+        self.assertEqual(software(), ["nginx", "Apache", "HAProxy", "Caddy"])
+        self.assertEqual(software(stack=["Apache httpd"]), ["Apache"])
+        self.assertEqual(software(stack=["OpenResty (nginx)"]), ["nginx"])
+        self.assertEqual(software(stack=["Microsoft IIS"]), [])
+        self.assertEqual(software(service="SMTP STARTTLS"), ["Postfix"])
+        self.assertEqual(software(port=993), ["Dovecot"])
+        self.assertEqual(software(service="LDAP StartTLS"), [])
+        text, settings, source = self.advise(stack=["Cloudflare", "nginx"])
+        self.assertTrue(text.startswith("Cloudflare answers for this site"))
+        self.assertEqual((settings, source), ([], None))
+        self.assertTrue(self.advise(protocols=("TLS 1.2",))[0].startswith("Turn on TLS 1.3 first"))
+
+    def test_same_groups_everywhere(self):
+        wanted = ["x25519mlkem768", "x25519", "p-256", "secp384r1"]
+        for entry in advice.WEB + advice.SMTP + advice.MAILBOX:
+            found = re.findall("x25519mlkem768|x25519|prime256v1|secp256r1|secp384r1", entry["setting"].lower())
+            self.assertEqual([re.sub("prime256v1|secp256r1", "p-256", g) for g in found], wanted, entry["software"])
+
+    def test_ssh_and_ikev2(self):
+        old = FakeSSH("SSH-2.0-OpenSSH_8.9p1", kex=["curve25519-sha256"]).scan()["assessment"]["advice"]
+        self.assertEqual([s["setting"] for s in old["settings"]], ["KexAlgorithms ^mlkem768x25519-sha256"])
+        self.assertEqual(FakeSSH("SSH-2.0-Cisco-1.25", kex=["curve25519-sha256"]).scan()["assessment"]["advice"]["settings"], [])
+        self.assertIsNone(FakeSSH("SSH-2.0-x", kex=["mlkem768x25519-sha256"]).scan()["assessment"]["advice"])
+        self.assertIsNone(FakeIKE(addke=(36,)).scan()["assessment"]["advice"])
+        self.assertTrue(FakeIKE(version=0x10).scan()["assessment"]["advice"]["text"].startswith("Move to IKEv2 first"))
 
 
 class BrowserViewTests(unittest.TestCase):
@@ -1000,6 +1138,29 @@ class LoopbackTests(unittest.TestCase):
         r = self.faulty("drops-large")
         self.assertEqual((r["modern_client"]["large_hello"], r["tls13"]["pq_handshake"]["verified"]), ("size", False))
         self.assertIn("Rejects a ClientHello with an ML-KEM key share", self.titles(r))
+
+    @needs_mlkem
+    def test_mail_servers_and_unknown_names_are_not_blamed(self):
+        r = self.faulty("not-http")
+        self.assertEqual((r["modern_client"]["error"], r["tls13"]["pq_handshake"]["verified"], r["http"]), (None, True, None))
+        self.assertNotIn("Current browsers cannot connect", self.titles(r))
+        self.assertIn("self-signed", r["certificate"]["trust_error"].replace("self signed", "self-signed"))
+        r = self.faulty("no-name")
+        self.assertEqual((r["modern_client"]["large_hello"], r["modern_client"]["group"], r["tls13"]["pq_handshake"]["verified"]),
+                         ("ok", None, None))
+        self.assertNotIn("Rejects a ClientHello with an ML-KEM key share", self.titles(r))
+        self.assertIn("Current browsers cannot connect", self.titles(r))
+        self.assertEqual(r["assessment"]["grade"], "B")
+
+    def test_certificate_of_a_server_that_does_not_speak_http(self):
+        server = LoopbackServer(self.pem)
+        proxy = FaultyProxy(server.port, "not-http")
+        scanner = Scanner("localhost", proxy.port, timeout=3, allow_private=True)
+        scanner.address = "127.0.0.1"
+        conn, cert, chain = scanner.full_handshake()
+        proxy.close()
+        server.close()
+        self.assertEqual((cert["trusted"], len(chain), "error" in conn, scanner.alpn), (False, 1, False, []))
 
     @needs_mlkem
     def test_lossy_connection_is_not_blamed(self):

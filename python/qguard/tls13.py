@@ -127,7 +127,7 @@ def _u16s(values):
     return b"".join(struct.pack("!H", v) for v in values)
 
 
-def _client_hello(host, groups, shares, modern):
+def _client_hello(host, groups, shares, modern, alpn):
     exts = b""
     if host and not _is_ip(host):
         name = host.encode("ascii")
@@ -136,7 +136,8 @@ def _client_hello(host, groups, shares, modern):
     if modern:
         exts += _ext(11, _vec(b"\x00", 1)) + _ext(23, b"") + _ext(0xFF01, b"\x00")
     exts += _ext(13, _vec(_u16s(_MODERN_SIGNATURES if modern else registry.SIG_SCHEMES), 2))
-    exts += _ext(16, _vec(_vec(b"h2", 1) + _vec(b"http/1.1", 1), 2))
+    if alpn:
+        exts += _ext(16, _vec(b"".join(_vec(p.encode(), 1) for p in alpn), 2))
     exts += _ext(43, _vec(_u16s([0x0304, 0x0303] if modern else [0x0304]), 1))
     exts += _ext(45, _vec(b"\x01", 1))
     exts += _ext(51, _vec(b"".join(struct.pack("!H", g) + _vec(shares[g].public, 2) for g in groups if g in shares), 2))
@@ -163,7 +164,7 @@ def _alert(payload):
 
 
 def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude=None,
-              modern=False, small=False, split=False):
+              modern=False, small=False, split=False, alpn=("h2", "http/1.1")):
     """Complete the key exchange with one of `groups` and decrypt the server's flight.
 
     modern: send a browser's ClientHello instead. The server may then also answer
@@ -182,7 +183,7 @@ def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude
     if any(g not in SUPPORTED and g not in CLASSICAL for g in offered):
         raise ValueError("no ML-KEM implementation available for this group")
     shares = {g: _ClassicalShare(g) if g in CLASSICAL else _HybridShare(g) for g in offered}
-    hello = _client_hello(host, groups, shares, modern)
+    hello = _client_hello(host, groups, shares, modern, alpn)
     record = b"\x16\x03\x01" + struct.pack("!H", len(hello)) + hello
     with socket.create_connection((address, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
