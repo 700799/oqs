@@ -1,9 +1,10 @@
 # QGuard
 
 A web page where you type a host and press **Scan** to see whether it is
-quantum-safe: which protocol versions it accepts, whether it negotiates
-post-quantum (ML-KEM) key exchange, which groups and ciphers it supports, what
-its certificate is signed with, and what software is serving it.
+quantum-safe. The answer is a plain yes, partly or no, with the reason and the
+setting that fixes it. Folded away below are the measurements: protocol
+versions, post-quantum (ML-KEM) key exchange, groups, ciphers, certificate and
+server software.
 
 Written in plain modern JavaScript with no dependencies. The same code runs on
 Cloudflare Workers, Vercel, Node, and in GitLab CI. The scanner is also
@@ -222,6 +223,46 @@ of them.
 | SSH: post-quantum hybrid, ML-KEM hybrid, post-quantum host key | The same protections for SSH sessions and host identity |
 | IKEv2: ML-KEM additional key exchange (RFC 9370), intermediate exchange (RFC 9242), PPK (RFC 8784) | Quantum-safe keying for IPsec tunnels |
 
+### The answer, and what it leaves out
+
+| Answer | Meaning |
+| --- | --- |
+| Yes | Current browsers (or SSH or VPN clients) get a post-quantum key exchange. Older ones may not |
+| Partly | ML-KEM is offered, but some or all current clients do not get it, or other connections can be broken today |
+| No | Every connection uses a classical key exchange |
+| Can't tell | Something between the scanner and the site answered in its place |
+
+**Can't tell** protects against a false "yes". Company networks, antivirus
+programs and proxies open TLS connections to inspect them, and a scan from such
+a network measures them, not the site. They make up a certificate for the site,
+which cannot carry proof of being in the public certificate logs (RFC 6962) that
+browsers require of every public certificate authority. When a certificate for
+the right name on a public address lacks that proof, the scan gives no grade and
+names the issuer. If a site is meant to use a certificate authority of its own,
+pass `--own-ca`. Internal addresses are exempt.
+
+Every result also lists what a scan from outside cannot show: the connection
+from a CDN or load balancer to the servers behind it, and other host names of
+the same organisation. In JSON these are `assessment.answer` and
+`assessment.limits`.
+
+### Command line
+
+```
+www.wikipedia.org                  A   Yes, for current browsers    kex=X25519MLKEM768           tls=1.2/1.3
+ssh://old.example.com              C   No                           kex=curve25519-sha256
+    Why: Every session uses a classical key exchange, so a session recorded today could be decrypted later by a quantum computer.
+    - No post-quantum key exchange
+    Fix: Use SSH software that offers mlkem768x25519-sha256 and put that method first. Clients that do not know it still connect with a classical one.
+      OpenSSH, sshd_config (needs OpenSSH 9.9 or later; the default since 10.0):
+        KexAlgorithms ^mlkem768x25519-sha256
+```
+
+`--brief` prints one line per target. The exit code is 0 when every target was
+scanned, whatever its grade, 1 when at least one could not be (unreachable,
+refused, or intercepted), and 2 when there was nothing to scan or an option is
+wrong. `--ignore-errors` turns 1 into 0.
+
 ### Grades
 
 | Grade | Meaning |
@@ -232,6 +273,7 @@ of them.
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
 | F | Broken today: SSL 3.0, no TLS 1.2+, NULL/export/anonymous ciphers, or RSA or DH keys under 1024 bits |
+| ? | Not graded: something else answered in place of the site |
 
 A server with ML-KEM gets a B instead of an A when:
 
@@ -293,6 +335,9 @@ with its abuse controls. Open it from a checkout with Jupyter; it needs
 
 ### Limits
 
+* An interception is recognised by what the box leaves out of its certificate. One
+  that copied the site's public-log proof into a made-up certificate would not
+  be noticed: the proof is looked for, its signature is not checked.
 * HTTP/3 is asked which group it picks; its handshake is not completed.
 * The full scan covers one IP address per host. Up to three others are asked
   one question each, and nodes behind the same address may still differ.

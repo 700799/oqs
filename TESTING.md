@@ -3,15 +3,16 @@
 What is tested in qguard, how, what each test proves, and what is not tested.
 Written for someone who wants to check the claims rather than take them on trust.
 
-Last full run: 2026-12-25, version 2.3.0, Node 22.23.5 and Python 3 with OpenSSL 3.5.9 and `cryptography` 50.0.1.
+Last full run: 2026-12-31, version 2.4.0, Node 22.23.5 and Python 3 with OpenSSL 3.5.9 and `cryptography` 50.0.1.
 
 | Suite | File | Tests | Result | Time |
 |---|---|---|---|---|
-| JavaScript | `test/scanner.test.mjs` | 69 in 12 groups | 69 pass, 0 fail, 0 skipped | about 11 s |
-| Python | `python/tests/test_qguard.py` | 66 in 10 classes | 66 pass, 0 fail, 0 skipped | about 17 s |
+| JavaScript | `test/scanner.test.mjs` | 74 in 13 groups | 74 pass, 0 fail, 0 skipped | about 12 s |
+| Python | `python/tests/test_qguard.py` | 72 in 11 classes | 72 pass, 0 fail, 0 skipped | about 18 s |
 | Grader comparison | `tools/parity.py`, `tools/parity.mjs` | 20,000 random results and about 2,000 inventories | 0 differences | about 10 s |
 | ML-KEM and ChaCha20-Poly1305 against Wycheproof | `tools/wycheproof.mjs` | 2,041 | 0 fail, 9 skipped (nonce sizes TLS does not use) | about 2 s plus the download |
 | Inventories against the CycloneDX 1.6 schema | `tools/cbom_schema.py` | 500 of the random inventories | 0 invalid | about 10 s |
+| Both scanners against OpenSSL 3.5 and OpenSSH 10 on public servers | `tools/public_sites.py`, run from GitHub's servers | 26 | 26 reached, 26 confirmed, 0 differences | about 2 min |
 
 ```sh
 npm test                                              # JavaScript
@@ -200,14 +201,15 @@ CCM suites, Brainpool curves.
 | round-trips fresh keys and rejects tampering | For 512, 768, 1024: key and ciphertext sizes; decapsulation returns the encapsulated secret; one flipped bit gives a different secret; a short ciphertext throws `wrong length` | Covers the random-key path the vectors do not use |
 | refuses keys that FIPS 203 calls invalid | A public key with a coefficient of 3329 or more, one of the wrong length, and a private key whose hash does not fit are refused | FIPS 203 section 7 requires these checks. Wycheproof found that they were missing |
 
-### 3.3 `abuse guards` (4 tests)
+### 3.3 `abuse guards` (5 tests)
 
 | Test | Checks |
 |---|---|
 | accepts only public addresses | 4 public addresses accepted (including IPv4-mapped `::ffff:8.8.8.8`); 25 rejected: loopback, RFC 1918, link-local and metadata, carrier NAT, multicast, broadcast, benchmarking and documentation ranges, IPv6 unspecified, link-local, unique-local, multicast, mapped private, 6to4 and NAT64 wrapping private addresses, garbage, empty |
 | refuses private targets | Full `scan()` of `127.0.0.1`, `localhost`, `[::1]`, `169.254.169.254`, `ssh://10.0.0.1` returns `refused: true` |
 | matches the deny list with subdomains | `example.mil` blocks itself and `a.b.example.mil`, not `notexample.mil` |
-| enforces command-line limits | Runs the real CLI: more targets than `--max-adhoc`; SSH and IKE without opt-in; non-standard port; a deny-listed host (exit code 2); `localhost` |
+| enforces command-line limits | Runs the real CLI: more targets than `--max-adhoc`; SSH and IKE without opt-in; non-standard port; a deny-listed host (exit code 2); `localhost` (1, or 0 with `--ignore-errors`); no target at all |
+| explains results on the command line | A classical SSH server prints the reason, the problem and the OpenSSH setting; `--brief` one line; a good server one line; a bad grade exits with 0, a target that was never scanned with 1 |
 
 ### 3.4 `ssh` (8 tests)
 
@@ -285,12 +287,13 @@ Results are built by hand, so these run without a network.
 A mixed chain (ML-DSA leaf under an RSA intermediate) is `partial`, and the report names the
 classical link and counts "1 of 2 certificate(s) sent are post-quantum".
 
-### 3.8 `grading of what browsers really get` (7 tests)
+### 3.8 `grading of what browsers really get` (8 tests)
 
 Hand-built results again. Each test starts from a healthy server with grade A and changes one thing.
 
 | Test | Checks |
 |---|---|
+| answers plainly, and says what it cannot see | Yes, partly and no, each with and without connections that can be broken today; "browsers" only when a website answered; a CDN is named |
 | has nothing to say against a healthy server | Grade A and no warnings at all, so each later warning comes from the change |
 | holds back a server that browsers do not reach with ML-KEM | Browsers get a classical group; a server with only `SecP384r1MLKEM1024`; browsers refused. A result that could not be measured costs nothing |
 | reports requests that break in transit | `split` and `size` each give their own warning and grade B |
@@ -344,6 +347,14 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | scans SMTP with STARTTLS | SMTP mode; `plain` mode | Protocol `starttls`, Postfix banner kept, no HTTP section; without STARTTLS a clear error |
 | reports non-TLS services and closed ports | Plain TCP echo; then the same port closed | "No TLS handshake succeeded"; "TCP connection" error |
 
+### 3.13 `interception` (3 tests)
+
+| Test | Checks |
+|---|---|
+| tells a made-up certificate from one a public authority issued | Flagged: right name, unknown issuer, no public-log proof. Not flagged: proof in the certificate or the handshake, another name, self-signed, expired, `--own-ca`. A known inspection product is flagged even then |
+| reads the proof from the handshake | A real `openssl s_server` that sends it in TLS 1.2 and in TLS 1.3, and one that does not |
+| gives no grade when something else answered | A server whose certificate says it is from Zscaler: grade "?", "Can't tell", no advice, exit code 1 |
+
 ---
 
 ## 4. Python suite, test by test
@@ -353,9 +364,10 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | Class | Tests | Notes |
 |---|---|---|
 | `QUICTests` (2) | `rfc9001_server_packet`, `group_over_quic` | Same as JavaScript |
-| `BrowserViewTests` (8) | One per topic in 3.8, plus `certificate_problem` | Name, dates and self-signature are judged without OpenSSL |
+| `BrowserViewTests` (10) | One per topic in 3.8, plus `certificate_problem` and `says_what_it_cannot_see` | Name, dates and self-signature are judged without OpenSSL |
 | `ParsingTests` (7) | `parse_target`, `client_hello_shape`, `parse_hello_retry_request`, `parse_alert_and_garbage`, `registry`, `fingerprint` | Bad targets include shell-injection shapes (`a;rm -rf /`, `$(id).com`). The HelloRetryRequest is split across two TLS records to test reassembly. An alert, an HTTP reply and an empty reply are each classified |
-| `AbuseGuardTests` (4) | `public_address`, `private_targets_refused`, `denylist`, `cli_limits` | `cli_limits` also checks that nothing is written when every target is refused |
+| `InterceptionTests` (3) | `rule`, `proof_in_the_handshake`, `no_grade_when_something_else_answered` | Same as JavaScript |
+| `AbuseGuardTests` (5) | `public_address`, `private_targets_refused`, `denylist`, `cli_limits`, `cli_explains_results` | `cli_limits` also checks that nothing is written when every target is refused |
 | `SSHTests` (7) | `modern_server`, `classical_and_weak`, `real_key_exchange`, `both_directions`, `weak_methods_under_other_names`, `extension_signals_are_not_methods`, `ssh1_and_not_ssh` | Adds: RC4 (`arcfour`) gives F even with a post-quantum key exchange; classical-only modern server gives C |
 | `InventoryTests` (2) | `tls_result`, `command_line_writes_ssh_inventory` | The second runs `--cbom` |
 | `AdviceTests` (4) | `only_when_ml_kem_is_missing`, `settings_fit_the_server`, `same_groups_everywhere`, `ssh_and_ikev2` | Adds: every TLS setting names the same groups in the same order |
@@ -381,6 +393,16 @@ Differences that matter:
 
 These were run during development. They are not in the repository and do not run in CI, so
 treat them as evidence from one day, not as a standing guarantee.
+
+### For version 2.4.0
+
+| Check | Result |
+|---|---|
+| 26 public servers from GitHub's servers: 22 websites, Gmail over IMAPS and SMTP, GitHub and GitLab over SSH, each also asked by OpenSSL 3.5.10 or OpenSSH 10.0 | Same key exchange in all 26, by both scanners. ML-KEM completed with 24. No certificate taken for intercepted. This check is in the repository and runs on pull requests that change it |
+| The same check from the development machine, behind a gateway that inspects traffic | All four websites tried were flagged as intercepted, by both scanners. **2.3 and earlier graded the gateway as the site**: `github.com` got an A, while the real one gave a classical X25519 and a C |
+| A real `openssl s_server` sending the public-log proof in the handshake | Both scanners read it, over TLS 1.2 and TLS 1.3 |
+| 14 deliberate defects in the new code (7 per language) | All 14 caught |
+| Page in Chromium, 1280 and 390 pixels wide, light and dark: yes, no, can't tell, SSH, a failed scan and a result saved by 2.3 | No script errors, no sideways scrolling. A good result takes about one screen instead of six (computer) or nine (phone) |
 
 ### For version 2.3.0
 
@@ -411,6 +433,8 @@ treat them as evidence from one day, not as a standing guarantee.
 | Page in Chromium with lab results, 1100 and 390 pixels wide | New rows shown, no script errors, no sideways scrolling |
 
 ### For earlier versions
+
+The `github.com` results below describe the gateway in front of the development machine, not GitHub (see 2.4.0).
 
 | Check | Result |
 |---|---|
@@ -448,10 +472,13 @@ treat them as evidence from one day, not as a standing guarantee.
   its direct TLS port.
 - **Post-quantum certificates from a public CA.** Real ML-DSA and SLH-DSA certificates made with OpenSSL were
   scanned in the lab, but none from a CA, and none in the automated tests.
-- **Certificate trust on a trusted chain.** The automated tests see only a self-signed
-  certificate. The trusted path was seen once, by hand, on `github.com`.
-- **Many real sites.** Only `github.com` was scanned over the internet, and that through this
-  environment's outbound proxy.
+- **Certificate trust on a trusted chain.** The two suites see only untrusted certificates. The trusted path runs
+  in the public-site check.
+- **Real sites with rare faults.** The 26 public servers are large and well run. None is of the kind that drops
+  large requests or fails its ML-KEM exchange. No VPN gateway is among them.
+- **Commercial inspection products.** One real gateway was recognised by its missing public-log proof. The list of
+  product names was written from knowledge of the products; none was at hand. A wrong name there costs only the
+  name in the message, unless `--own-ca` or an internal address rules out the general check.
 - **Timing side channels.** The JavaScript ML-KEM is not constant-time. It handles only one-time
   keys that the scanner itself generates and discards, so there is no long-term secret to leak.
   It must not be reused as a general-purpose library.

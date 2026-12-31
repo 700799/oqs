@@ -19,14 +19,14 @@ It needs Python 3.10 or newer. The only dependency is `cryptography`.
 ## Your first scan
 
 ```sh
-qguard github.com
+qguard www.wikipedia.org
 ```
 
 ```
-github.com                         A   Quantum-safe key exchange    kex=X25519MLKEM768           tls=1.2/1.3
+www.wikipedia.org                  A   Yes, for current browsers    kex=X25519MLKEM768           tls=1.2/1.3
 ```
 
-One line per host: the grade, a verdict, the key exchange group a modern browser would get, and the TLS versions accepted.
+One line per host: the grade, a plain answer to "is it quantum-safe?", the key exchange group a modern browser would get, and the TLS versions accepted. When something needs attention, the reason and the setting that fixes it follow underneath.
 
 `X25519MLKEM768` is a **hybrid**: the classic X25519 exchange and ML-KEM-768 run together, and the session key depends on both. If either one holds, the session is safe. It is what Chrome, Firefox, Edge and Safari offer by default today.
 
@@ -40,6 +40,7 @@ One line per host: the grade, a verdict, the key exchange group a modern browser
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
 | F | Broken today: SSL 3.0, no TLS 1.2+, or NULL, export or anonymous ciphers |
+| ? | Not graded: something else answered in place of the site (see below) |
 
 Things that pull an A down to B: TLS 1.0 or 1.1 still switched on, weak ciphers, an untrusted certificate, a server that supports ML-KEM but prefers a classical group, or ML-KEM-512 as the only or preferred size.
 
@@ -48,7 +49,7 @@ Almost nobody gets an A+ yet. Public certificate authorities do not issue post-q
 ## The full report
 
 ```sh
-qguard github.com --json
+qguard www.wikipedia.org --json
 ```
 
 This prints everything as JSON: every protocol version tried, every TLS 1.3 group and cipher suite accepted, the certificate chain, findings, and a checklist. The checklist is the quickest part to read:
@@ -92,6 +93,12 @@ Supporting ML-KEM and delivering it are different things. From version 2.2, qgua
 
 A problem with any of these holds the grade at B, and the finding says which one it is.
 
+### It notices when something is in the way
+
+Many company networks and some antivirus programs open TLS connections to inspect them. A scan from behind one measures that box, not the site, and can report a perfect result for a server that has no ML-KEM at all. It happened while qguard itself was being tested.
+
+From version 2.4, qguard looks for proof that the certificate is in the public logs browsers insist on. A box that makes up certificates cannot provide it. Without that proof there is no grade, and the answer is "Can't tell". Scan again from another network, or add `--own-ca` if your site uses a certificate authority of its own.
+
 ## 512, 768 or 1024?
 
 ML-KEM comes in three sizes.
@@ -117,7 +124,7 @@ if result["status"] != "ok":
     print("Scan failed:", result["error"])
 else:
     a = result["assessment"]
-    print(a["grade"], a["verdict"])
+    print(a["grade"], "- quantum-safe?", a["answer"]["text"])
     print("Modern clients get:", a["default_group"])
 
     for finding in a["findings"]:
@@ -131,7 +138,7 @@ else:
 
 | Key | Contents |
 |---|---|
-| `assessment` | `grade`, `verdict`, `summary`, `findings`, `features` |
+| `assessment` | `grade`, `answer`, `summary`, `findings`, `advice` (settings that fix it), `limits`, `features` |
 | `protocols` | SSL 3.0 through TLS 1.3, each marked supported or not |
 | `tls13` | Groups, cipher suites, the server's preference, `pq_handshake` |
 | `tls12` | Cipher suites, curves, Diffie-Hellman size |
@@ -177,6 +184,8 @@ sys.exit(1 if failed else 0)
 
 Run it after a deploy, or on a schedule. A TLS library upgrade or a changed load balancer setting can quietly remove ML-KEM, and this is how you find out the same day.
 
+The command line has an exit code for scripts too: 0 when every target was scanned, whatever its grade, and 1 when one could not be.
+
 ## Not just websites
 
 **Mail.** STARTTLS services are upgraded first, then scanned like any TLS server:
@@ -193,7 +202,7 @@ qguard --protocols tls,ssh,ike ssh://bastion.example.com ike://vpn.example.com
 
 For SSH, qguard reads the algorithms the server offers in a single connection, without logging in. It recognises `mlkem768x25519-sha256` and `sntrup761x25519-sha512`, the hybrids OpenSSH ships. For IKEv2 it checks for ML-KEM as an additional key exchange (RFC 9370) and post-quantum preshared keys (RFC 8784).
 
-One difference to keep in mind: for SSH and IKEv2 the tool reports what the server *offers*. The completed-handshake proof is for TLS only.
+One difference to keep in mind: for TLS and for SSH with `mlkem768x25519-sha256`, qguard completes the key exchange. For IKEv2 it reports what the gateway accepts and stops there.
 
 ## Built-in limits
 
@@ -208,7 +217,7 @@ Scan what you run, or what you have permission to test.
 
 ## I got a C. Now what?
 
-A C means TLS 1.3 works but only classical key exchange is accepted. The usual fixes:
+A C means TLS 1.3 works but only classical key exchange is accepted. qguard prints the setting for your server software when it recognises it. The usual fixes:
 
 - **OpenSSL 3.5 or newer** enables `X25519MLKEM768` by default. Upgrading the library, and the web server built against it, is often all it takes.
 - **nginx, Apache, HAProxy**: if you set the curve or group list by hand (for example `ssl_ecdh_curve`), add `X25519MLKEM768` at the front. A hand-written list is the most common reason a modern server still has no ML-KEM.
@@ -218,7 +227,7 @@ A C means TLS 1.3 works but only classical key exchange is accepted. The usual f
 Then scan again. The line you are looking for:
 
 ```
-example.com                        A   Quantum-safe key exchange    kex=X25519MLKEM768           tls=1.2/1.3
+example.com                        A   Yes, for current browsers    kex=X25519MLKEM768           tls=1.2/1.3
 ```
 
 ## What it does not tell you

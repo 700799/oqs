@@ -19,6 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "python"))
+from qguard.__main__ import _line, _why  # noqa: E402
+
 TARGETS = sys.argv[1] if len(sys.argv) > 1 else str(ROOT / "tools" / "public_sites.txt")
 OPTIONS = ["-f", TARGETS, "--protocols", "tls,starttls,ssh", "--contact", "https://github.com/700799/oqs", "--json",
            "--ignore-errors"]
@@ -70,10 +73,8 @@ def got(result):
 
 
 def main():
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(scan, [sys.executable, "-m", "qguard"], PYTHONPATH=str(ROOT / "python"))
-        python = first.result()              # one after the other: a server should see one scan at a time
-        javascript = pool.submit(scan, ["node", "bin/qguard.mjs"]).result()
+    python = scan([sys.executable, "-m", "qguard"], PYTHONPATH=str(ROOT / "python"))
+    javascript = scan(["node", "bin/qguard.mjs"])        # afterwards: a server should see one scan at a time
     reached = [t for t in python if python[t]["status"] == "ok" and javascript[t]["status"] == "ok"]
     with ThreadPoolExecutor(8) as pool:
         judged = dict(zip(reached, pool.map(lambda t: judge(python[t]), reached)))
@@ -108,11 +109,12 @@ def main():
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
             handle.write(text + "\n")
-    for target in python:                    # what decided each result, for the log
-        a = (python[target].get("assessment") or {})
-        leaf = ((python[target].get("certificate") or {}).get("chain") or [{}])[0]
-        print("%s | %s | issuer %s, sct %s | %s" % (target, python[target].get("address"), leaf.get("issuer_cn"), leaf.get("sct"),
-              "; ".join(f["title"] for f in a.get("findings", []) if f["severity"] in ("bad", "warn")) or python[target].get("error") or "no warnings"))
+    print("\nWhat the command line prints, and what it was told:")
+    for target, result in python.items():
+        leaf = ((result.get("certificate") or {}).get("chain") or [{}])[0]
+        print("\n".join([_line(result)] + _why(result)))
+        print("    (address %s, certificate from %s, publicly logged: %s, software: %s)"
+              % (result.get("address"), leaf.get("issuer_cn"), leaf.get("sct"), ", ".join((result.get("http") or {}).get("stack") or []) or "-"))
     return 1 if faults else 0
 
 

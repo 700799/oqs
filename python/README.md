@@ -16,8 +16,13 @@ qguard example.com --cbom inventory.cdx.json   # CycloneDX 1.6 crypto inventory
 ```
 
 ```
-example.com                        A   Quantum-safe key exchange    kex=X25519MLKEM768           tls=1.2/1.3
+www.wikipedia.org                  A   Yes, for current browsers    kex=X25519MLKEM768           tls=1.2/1.3
 ```
+
+A result that needs attention also gets the reason and the setting that fixes
+it (`--brief` leaves them out). The exit code is 0 when every target was
+scanned, whatever its grade, 1 when at least one could not be, and 2 when there
+was nothing to scan or an option is wrong. `--ignore-errors` turns 1 into 0.
 
 From Python:
 
@@ -25,13 +30,19 @@ From Python:
 from qguard.scan import scan
 
 result = scan("example.com")
-print(result["assessment"]["grade"], result["assessment"]["verdict"])
+print(result["assessment"]["grade"], result["assessment"]["answer"]["text"])
 for feature in result["assessment"]["features"]:
     print(feature["status"], feature["name"], "-", feature["what"])
 ```
 
 ## What it reports
 
+* **A plain answer:** yes, partly or no for current clients, and a list of what a
+  scan from outside cannot show (`assessment["answer"]`, `assessment["limits"]`).
+* **Interception:** when a company proxy or antivirus program answers in place of
+  the site, there is no grade and the answer is "Can't tell". It is recognised by
+  a certificate without the public-log proof that every public certificate
+  authority must provide. Use `--own-ca` for sites with an authority of their own.
 * **Key exchange:** ML-KEM hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`,
   `SecP384r1MLKEM1024`), pure ML-KEM, obsolete draft Kyber and classical groups,
   and which one the server picks by default. TLS 1.3 groups are read from
