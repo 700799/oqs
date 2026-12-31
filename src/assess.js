@@ -16,6 +16,11 @@
 //       TLS 1.0/1.1 enabled, weak ciphers, or no forward secrecy).
 //   F   Broken today, quantum computer or not: SSL 3.0, no TLS 1.2+, or
 //       NULL/export/anonymous cipher suites, or RSA/DH keys under 1024 bits.
+//   ?   Not graded: something between the scanner and the server answered in
+//       its place, so the measurements describe that and not the server.
+//
+// `answer` puts the same judgement as a plain yes, partly, no or unknown, and
+// `limits` says what a scan from outside cannot show.
 //
 // Output is kept identical (keys, key order, strings) to python/qguard/assess.py.
 import * as advice from './advice.js';
@@ -71,8 +76,8 @@ export function assess(result) {
     } else if (defaultPq) {
       add(GOOD, 'Key exchange', `Modern clients get ${str(defaultGroup)}`,
         'When a client lists post-quantum groups first (as current Chrome, Firefox, ' +
-        `Edge and Safari do), the server selects ${str(defaultGroup)}. Traffic recorded today cannot be ` +
-        'decrypted later by a quantum computer.');
+        `Edge and Safari do), the server selects ${str(defaultGroup)}. That protects their traffic from being ` +
+        'recorded today and decrypted later by a quantum computer. Clients without ML-KEM do not get this.');
     } else if (client && !client.error && !pqGroups.some((g) => g.name === 'X25519MLKEM768')) {
       add(WARN, 'Key exchange', 'Current browsers get a classical key exchange',
         `The server supports ML-KEM only through ${names(pqGroups)}, which browsers do not offer. They offer ` +
@@ -342,16 +347,16 @@ export function assess(result) {
   } else if (kex === 'pq' && (grade === 'A' || grade === 'B')) {
     verdict = 'Quantum-safe key exchange';
     summary = auth !== 'pq'
-      ? 'Confidentiality is protected against harvest-now-decrypt-later. ' +
-        'Authentication is still classical, like the rest of the public Web PKI.'
+      ? `Up-to-date clients get ${str(defaultGroup)}, which protects their traffic even if it is recorded today. ` +
+        'Older ones may not. The certificate is not quantum-safe yet, which is normal today.'
       : 'Post-quantum key exchange and certificate, with configuration caveats.';
-    if (grade === 'B') summary += ' Configuration issues hold the grade back.';
+    if (grade === 'B') summary += ' Other settings hold the grade back.';
   } else if (grade === 'F') {
     verdict = 'Insecure today';
-    summary = 'Broken against classical attackers; quantum readiness is moot until this is fixed.';
+    summary = 'Some connections can be broken today, without a quantum computer. Fix that first.';
   } else {
     verdict = 'Not quantum-safe';
-    summary = 'Key exchange is classical only: traffic recorded today is exposed to future quantum decryption.';
+    summary = 'Every connection uses a classical key exchange, so traffic recorded today could be decrypted later by a quantum computer.';
   }
 
   const assessment = {
@@ -362,7 +367,46 @@ export function assess(result) {
   const missing = kex !== 'pq' || !(defaultPq || client?.error);
   assessment.advice = missing ? advice.tls(result, protocols['TLS 1.3']) : null;
   assessment.features = tlsFeatures(result, assessment);
+  assessment.answer = answer(verdict, kex === 'pq' && !gap, http.status ? 'current browsers' : 'current clients');
+  assessment.limits = tlsLimits(result);
+  if (cert.interception) notMeasured(assessment, cert.interception);
   return assessment;
+}
+
+/** The verdict as a plain answer to "is it quantum-safe?". `works`: those `who` ask get ML-KEM. */
+function answer(verdict, works, who) {
+  if (verdict === 'Quantum-safe') return { value: 'yes', text: 'Yes' };
+  if (verdict === 'Quantum-safe key exchange') return { value: 'yes', text: `Yes, for ${who}` };
+  if (verdict === 'Partly quantum-safe') return { value: 'partly', text: 'Partly' };
+  if (verdict === 'Not quantum-safe') return { value: 'no', text: 'No' };
+  return works ? { value: 'partly', text: 'Partly, and insecure today' } : { value: 'no', text: 'No, and insecure today' };
+}
+
+/** Something else answered for the server: keep the facts, but do not judge the server by them. */
+function notMeasured(assessment, { issuer, product }) {
+  const who = product ?? 'Something between the scanner and the site';
+  assessment.grade = '?';
+  assessment.verdict = 'Not measured';
+  assessment.summary = `${who} ${product ? 'answered' : 'seems to have answered'} instead of the site, so this result says nothing about the site itself.`;
+  assessment.answer = { value: 'unknown', text: "Can't tell" };
+  assessment.advice = null;
+  assessment.findings.unshift(finding(WARN, 'Authentication', `The connection was ${product ? '' : 'probably '}intercepted`,
+    `The certificate was issued by "${str(issuer)}" and carries no proof of being in the public logs that browsers require of ` +
+    'every public certificate authority. Company networks, antivirus programs and proxies do this to read encrypted traffic. ' +
+    'Scan again from another network. If the site is meant to use a certificate authority of its own, the command-line scanner accepts that with --own-ca.'));
+}
+
+// Services that answer visitors on behalf of a server behind them, as named by fingerprintStack.
+const FRONTS = ['Cloudflare', 'Amazon CloudFront', 'Fastly', 'Akamai', 'Vercel', 'Netlify', 'Azure Front Door', 'AWS Elastic Load Balancing',
+  'Google Front End', 'Fly.io', 'Varnish'];
+/** What a scan of this server cannot show, however good the grade. */
+function tlsLimits(result) {
+  const stack = (result.http || {}).stack ?? [], front = FRONTS.find((name) => stack.includes(name));
+  return [
+    front ? `${front} answers visitors for this site. Its own connection to the server behind it cannot be seen from outside, and may not be quantum-safe.`
+      : 'If a proxy or load balancer answers here, its connection to the servers behind it cannot be seen from outside.',
+    'Only this one address was checked. Other names of the same organisation, such as www, login, API and mail servers, can be set up differently.',
+  ];
 }
 
 /**
@@ -394,24 +438,24 @@ function weakLinks(chain) {
   };
 }
 
-function finish(grade, kex, auth, defaultGroup, findings, pqSummary, classicalSummary, gap = null) {
+function finish(grade, kex, auth, defaultGroup, findings, pqSummary, classicalSummary, { who, limits, gap = null }) {
   let verdict, summary;
   if (grade === 'A+') {
     [verdict, summary] = ['Quantum-safe', 'Post-quantum key exchange and post-quantum authentication.'];
   } else if (grade === 'F') {
     verdict = 'Insecure today';
-    summary = 'Broken against classical attackers; quantum readiness is moot until this is fixed.';
+    summary = 'Some connections can be broken today, without a quantum computer. Fix that first.';
   } else if (gap) {
     [verdict, summary] = ['Partly quantum-safe', gap];
   } else if (kex === 'pq') {
     [verdict, summary] = ['Quantum-safe key exchange', pqSummary];
-    if (grade === 'B') summary += ' Configuration issues hold the grade back.';
+    if (grade === 'B') summary += ' Other settings hold the grade back.';
   } else {
     [verdict, summary] = ['Not quantum-safe', classicalSummary];
   }
   return {
     grade, verdict, summary, key_exchange: kex, authentication: auth, default_group: defaultGroup,
-    findings: bySeverity(findings),
+    findings: bySeverity(findings), answer: answer(verdict, kex === 'pq' && !gap, who), limits,
   };
 }
 
@@ -430,7 +474,7 @@ function gradeSsh(ssh) {
   if (!('kex' in ssh)) {
     add(BAD, 'Protocols', 'SSH protocol 1 only',
       `SSH-1 has been broken for two decades. Banner: ${str(ssh.banner)}`);
-    return finish('F', 'classical', 'unknown', null, findings, '', '');
+    return finish('F', 'classical', 'unknown', null, findings, '', '', SSH_SCOPE);
   }
   if (version === '1.99') {
     add(WARN, 'Protocols', 'Server still accepts SSH protocol 1',
@@ -514,11 +558,12 @@ function gradeSsh(ssh) {
   } else if (pq.length) grade = weakAny || handshake.verified === false ? 'B' : auth === 'pq' ? 'A+' : 'A';
   else grade = weakAny ? 'D' : 'C';
   return finish(grade, pq.length ? 'pq' : 'classical', auth, defaultKex, findings,
-    'Current OpenSSH clients negotiate a post-quantum hybrid; host keys are still classical.',
-    'Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.',
-    pq.length && handshake.verified === false
-      ? 'Post-quantum key exchange is offered but does not complete: current OpenSSH clients choose it and may fail to connect.' : null);
+    'Current OpenSSH clients get a post-quantum key exchange. Older clients may not. The host keys are not quantum-safe yet, which is normal today.',
+    'Every session uses a classical key exchange, so a session recorded today could be decrypted later by a quantum computer.',
+    { ...SSH_SCOPE, gap: pq.length && handshake.verified === false
+      ? 'Post-quantum key exchange is offered but does not complete: current OpenSSH clients choose it and may fail to connect.' : null });
 }
+const SSH_SCOPE = { who: 'current SSH clients', limits: ['Each session is only as safe as the client: older SSH programs fall back to a classical key exchange.'] };
 
 /** Grade an IKEv2 gateway from its IKE_SA_INIT behaviour. */
 export function assessIke(result) {
@@ -535,7 +580,7 @@ function gradeIke(ike) {
     add(BAD, 'Protocols', `Gateway answers with ${str(ike.ike_version)} only`,
       'IKEv1 is deprecated (RFC 9395) and has no post-quantum key exchange. ' +
       'Migrate to IKEv2 first.');
-    return finish('D', 'classical', 'unknown', null, findings, '', 'IKEv1 has no post-quantum key exchange.');
+    return finish('D', 'classical', 'unknown', null, findings, '', 'IKEv1 has no post-quantum key exchange.', IKE_SCOPE);
   }
 
   const negotiated = ike.negotiated || {};
@@ -598,10 +643,11 @@ function gradeIke(ike) {
   const weakAny = weakGroups.length > 0 || Boolean(ike.accepts_3des);
   const grade = mlkem.length ? (addKe && !weakAny ? 'A' : 'B') : weakAny ? 'D' : 'C';
   return finish(grade, mlkem.length ? 'pq' : 'classical', 'unknown', defaultGroup, findings,
-    'The gateway negotiates ML-KEM alongside classical Diffie-Hellman for peers that offer it.',
-    'Key exchange is classical only: tunnel traffic recorded today is exposed to future ' +
-    'quantum decryption' + (ike.ppk ? ' unless peers use PPKs.' : '.'));
+    'The gateway adds ML-KEM for VPN clients that ask for it. Clients that do not ask still get a classical key exchange.',
+    'The key exchange is classical only, so tunnel traffic recorded today could be decrypted later by a quantum ' +
+    'computer' + (ike.ppk ? ', unless the peers use post-quantum preshared keys.' : '.'), IKE_SCOPE);
 }
+const IKE_SCOPE = { who: 'VPN clients that support it', limits: ['Only the first messages were exchanged. Whether real tunnels use ML-KEM depends on the settings at both ends.'] };
 
 // --------------------------------------------------------------------------
 // Quantum-safe feature checklist: what each feature is, what it does, and

@@ -1,13 +1,18 @@
 """Unit and loopback integration tests. Run from python/: python -m unittest -v"""
 
+import base64
+import contextlib
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -28,15 +33,18 @@ HAVE_MLKEM = ssl.OPENSSL_VERSION_INFO >= (3, 5)
 needs_mlkem = unittest.skipUnless(HAVE_MLKEM and tls13.SUPPORTED, "needs ML-KEM in OpenSSL and in cryptography")
 
 
-def make_cert(directory):
+def make_cert(directory, host="localhost", issuer=None, sct=False, days=30):
     key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, host)])
+    by = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, issuer or host)])
     now = datetime.datetime.now(datetime.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(by).public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), False)
-            .sign(key, hashes.SHA256()))
+            .not_valid_before(now - datetime.timedelta(days=40)).not_valid_after(now + datetime.timedelta(days=days))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(host)]), False))
+    if sct:
+        cert = cert.add_extension(x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.4.2"), b"\x04\x05proof"), False)
+    cert = cert.sign(key, hashes.SHA256())
     path = os.path.join(directory, "server.pem")
     with open(path, "wb") as handle:
         handle.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -386,9 +394,100 @@ class AbuseGuardTests(unittest.TestCase):
             self.assertEqual(main(["a.example:22", "-o", out]), 2)
             self.assertEqual(main(["www.blocked.example", "--denylist", deny, "-o", out]), 2)
             self.assertFalse(os.path.exists(out))
-            self.assertEqual(main(["localhost", "-o", out]), 0)
+            self.assertEqual(main(["localhost", "-o", out]), 1)
             with open(out) as handle:
                 self.assertEqual(json.load(handle)["results"], [])
+            self.assertEqual(main(["localhost", "--ignore-errors"]), 0)
+            self.assertEqual(main([]), 2)
+
+    @staticmethod
+    def run_cli(*args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main([*args, "--any-port", "--allow-private"])
+        return code, out.getvalue()
+
+    def test_cli_explains_results(self):
+        old = "ssh://127.0.0.1:%d" % FakeSSH("SSH-2.0-OpenSSH_8.9p1", kex=["curve25519-sha256"]).port
+        good = "ssh://127.0.0.1:%d" % FakeSSH("SSH-2.0-OpenSSH_10.0", kex=["mlkem768x25519-sha256"]).port
+        code, text = self.run_cli(old, "--protocols", "ssh")
+        self.assertEqual(code, 0)                                # a bad grade is a result, not a failure
+        self.assertRegex(text, r"C   No  .*\n    Why: Every session.*\n    - No post-quantum key exchange\n    Fix: .*\n"
+                               r"      OpenSSH, sshd_config .*:\n        KexAlgorithms \^mlkem768x25519-sha256\n$")
+        self.assertRegex(self.run_cli(old, "--protocols", "ssh", "--brief")[1], r"^ssh:[^\n]*\n$")
+        if tls13.SUPPORTED:
+            self.assertRegex(self.run_cli(good, "--protocols", "ssh")[1],
+                             r"^ssh:\S+ +A   Yes, for current SSH clients +kex=mlkem768x25519-sha256 *\n$")
+        self.assertEqual(self.run_cli(old, "not_a_host!", "--protocols", "ssh", "--brief")[0], 1)     # one was never scanned
+
+
+class InterceptionTests(unittest.TestCase):
+    """A box between the scanner and the site makes up certificates that no public log has seen."""
+
+    def leaf(self, host="site.example", **options):
+        with tempfile.TemporaryDirectory() as tmp, open(make_cert(tmp, host, **options), "rb") as handle:
+            cert = x509.load_pem_x509_certificate(handle.read())
+        return certinfo.describe(cert.public_bytes(serialization.Encoding.DER))
+
+    def test_rule(self):
+        box = self.leaf(issuer="Office Proxy CA")
+        self.assertEqual(certinfo.interception(box, "site.example", False, False), {"issuer": "Office Proxy CA", "product": None})
+        self.assertIsNone(certinfo.interception(box, "site.example", True, False))      # the proof came with the handshake
+        self.assertIsNone(certinfo.interception(box, "site.example", False, True))      # a CA of its own is expected
+        self.assertIsNone(certinfo.interception(box, "other.example", False, False))    # such boxes use the right name
+        real = self.leaf(issuer="Office Proxy CA", sct=True)
+        self.assertEqual((real["sct"], box["sct"], certinfo.interception(real, "site.example", False, False)), (True, False, None))
+        self.assertIsNone(certinfo.interception(self.leaf(), "site.example", False, False))                 # self-signed
+        self.assertIsNone(certinfo.interception(self.leaf(issuer="Old CA", days=-3), "site.example", False, False))
+        for own in (False, True):
+            self.assertEqual(certinfo.interception(self.leaf(issuer="Zscaler Root CA"), "site.example", False, own),
+                             {"issuer": "Zscaler Root CA", "product": "Zscaler"})
+        for nothing in (None, {"error": "x"}):
+            self.assertIsNone(certinfo.interception(nothing, "site.example", False, False))
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
+    def test_proof_in_the_handshake(self):
+        proof = bytes.fromhex("00001180" "0012" "0007" "0005" "0003616263")             # for TLS 1.2 and TLS 1.3 servers
+        with tempfile.TemporaryDirectory() as tmp:
+            pem, info = make_cert(tmp), os.path.join(tmp, "info.pem")
+            with open(info, "w") as handle:
+                handle.write("-----BEGIN SERVERINFOV2 FOR CT-----\n%s\n-----END SERVERINFOV2 FOR CT-----\n"
+                             % base64.b64encode(proof).decode())
+            # Only the step that reads the certificate: s_server answers one connection at a time.
+            tls13_step, tls12_step = lambda s: s._exchange(groups=[0x001D]), lambda s: s.legacy(0x0303)
+            for step, args, logged in ((tls13_step, ["-serverinfo", info], True), (tls12_step, ["-serverinfo", info], True),
+                                       (tls13_step, [], False), (tls12_step, [], False)):
+                with socket.create_server(("127.0.0.1", 0)) as free:
+                    port = free.getsockname()[1]
+                server = subprocess.Popen(["openssl", "s_server", "-accept", "127.0.0.1:%d" % port, "-cert", pem, "-www"] + args,
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    time.sleep(0.4)
+                    scanner = Scanner("localhost", port, timeout=4, allow_private=True)
+                    scanner.address = "127.0.0.1"
+                    self.assertTrue(step(scanner))
+                    self.assertEqual(scanner.logged, logged)
+                finally:
+                    server.kill()
+                    server.wait()
+
+    def test_no_grade_when_something_else_answered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = LoopbackServer(make_cert(tmp, issuer="Zscaler Intermediate Root CA"))
+            try:
+                target = "localhost:%d" % server.port
+                a = scan_module.scan(target, allow_private=True)["assessment"]
+                self.assertEqual((a["grade"], a["verdict"], a["answer"], a["advice"]),
+                                 ("?", "Not measured", {"value": "unknown", "text": "Can't tell"}, None))
+                self.assertEqual((a["findings"][0]["title"], a["findings"][0]["severity"]), ("The connection was intercepted", "warn"))
+                self.assertTrue(a["summary"].startswith("Zscaler answered instead of the site"))
+                code, text = AbuseGuardTests.run_cli(target)
+                self.assertEqual(code, 1)
+                self.assertRegex(text, r"\?   Can't tell .*\n    Why: Zscaler answered.*\n.*issued by "
+                                       r'"Zscaler Intermediate Root CA"\n    Try: ')
+                self.assertEqual(AbuseGuardTests.run_cli(target, "--ignore-errors")[0], 0)
+            finally:
+                server.close()
 
 
 def fake_result(groups=(), default=None, protocols=("TLS 1.2", "TLS 1.3"), suites12=(0xC030,), pq_cert=False,
@@ -967,6 +1066,34 @@ class BrowserViewTests(unittest.TestCase):
         grade, titles, status = self.look()
         self.assertEqual((grade, titles), ("A", []))
         self.assertEqual((status["pq_default"], status["large_hello"], status["http3_pq"]), ("partial", "yes", "yes"))
+
+    def test_plain_answer(self):
+        def says(**changes):
+            r = fake_result(groups=(0x11EC, 0x001D), default=0x11EC, suites12=changes.pop("suites12", (0xC030,)),
+                            pq_cert=changes.pop("pq_cert", False))
+            r.update({"modern_client": self.CLIENT, "http": {"status": 200, "http3": True}, "http3": self.H3})
+            r.update(changes)
+            a = assess.assess(r)
+            return a["answer"]["value"], a["answer"]["text"]
+        none = fake_result(groups=(0x001D,), default=0x001D)["tls13"]
+        self.assertEqual(says(), ("yes", "Yes, for current browsers"))
+        self.assertEqual(says(http=None), ("yes", "Yes, for current clients"))
+        self.assertEqual(says(pq_cert=True), ("yes", "Yes"))
+        self.assertEqual(says(modern_client=self.CLASSICAL), ("partly", "Partly"))
+        self.assertEqual(says(http3=dict(self.H3, group="x25519", kind="classical")), ("partly", "Partly"))
+        self.assertEqual(says(modern_client=self.CLASSICAL, tls13=none), ("no", "No"))
+        self.assertEqual(says(suites12=(0xC030, 0x0002)), ("partly", "Partly, and insecure today"))
+        self.assertEqual(says(suites12=(0xC030, 0x0002), modern_client=self.CLASSICAL), ("no", "No, and insecure today"))
+
+    def test_says_what_it_cannot_see(self):
+        def limits(stack):
+            r = fake_result(groups=(0x11EC,), default=0x11EC)
+            r["http"] = {"status": 200, "stack": stack}
+            return assess.assess(r)["limits"]
+        self.assertRegex(limits(["Cloudflare", "nginx"])[0], r"^Cloudflare answers visitors for this site\. .* cannot be seen from outside")
+        self.assertRegex(limits(["nginx"])[0], "^If a proxy or load balancer answers here")
+        self.assertRegex(limits([])[1], "^Only this one address was checked")
+        self.assertNotIn("cannot be decrypted", json.dumps(assess.assess(fake_result(groups=(0x11EC,), default=0x11EC))))
 
     def test_browsers_not_reached(self):
         grade, titles, _ = self.look(modern_client=self.CLASSICAL)

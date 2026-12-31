@@ -18,6 +18,8 @@ const IP_RE = /^(\d{1,3}\.){3}\d{1,3}$|:/;
 export const ext = (type, data) => concat(u16(type), u16(data.length), data);
 export const sniExt = (host) => ext(0, vec(concat(Uint8Array.of(0), vec(ascii(host), 2)), 2));
 export const sigAlgsExt = (schemes = [...SIG_SCHEMES.keys()]) => ext(13, vec(concat(...schemes.map(u16)), 2));
+/** Asks for proof that the certificate is in the public logs (RFC 6962), as browsers do. */
+export const SCT = 18;
 export const alpnExt = (protocols) => ext(16, vec(concat(...protocols.map((p) => vec(ascii(p), 1))), 2));
 export const isIp = (host) => IP_RE.test(host);
 
@@ -36,6 +38,7 @@ export function buildClientHello(host, legacyVersion, ciphers, { groups = null, 
     exts.push(ext(11, vec(Uint8Array.of(0), 1)));            // ec_point_formats: uncompressed
     exts.push(sigAlgsExt());
     if (alpn) exts.push(alpnExt(alpn));
+    exts.push(ext(SCT, new Uint8Array(0)));
     if (tls13) {
       exts.push(ext(43, vec(u16(0x0304), 1)));               // supported_versions
       exts.push(ext(45, vec(Uint8Array.of(1), 1)));          // psk_key_exchange_modes
@@ -53,7 +56,7 @@ export function buildClientHello(host, legacyVersion, ciphers, { groups = null, 
 
 export function newResult() {
   return { status: 'error', error: null, alert: null, version: null, cipher: null, hrr: false, group: null,
-    marker: false, certs: [], kexCurve: null, kexPublic: null, dhBits: null, kexSig: null, alpn: null, get ok() { return this.status === 'hello'; } };
+    marker: false, certs: [], kexCurve: null, kexPublic: null, dhBits: null, kexSig: null, alpn: null, sct: false, get ok() { return this.status === 'hello'; } };
 }
 
 export function parseServerHello(body, res) {
@@ -73,6 +76,7 @@ export function parseServerHello(body, res) {
     if (type === 43 && data.length >= 2) res.version = (data[0] << 8) | data[1];
     else if (type === 51 && data.length >= 2) res.group = (data[0] << 8) | data[1];
     else if (type === 16 && data.length > 3) res.alpn = String.fromCharCode(...data.subarray(3, 3 + data[2]));
+    else if (type === SCT && data.length > 2) res.sct = true;
   }
 }
 

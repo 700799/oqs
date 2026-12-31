@@ -1,0 +1,22 @@
+# Checks the scanner against well-known public servers, with OpenSSL 3.5 and OpenSSH 10 as judges.
+# Runs by hand, and on pull requests that change this check; never on a schedule.
+name: public-sites
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [tools/public_sites.*, .github/workflows/public-sites.yml]
+permissions:
+  contents: read
+concurrency: public-sites
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    container: python:3.13-trixie
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: openssl version && ssh -V && pip install --root-user-action ignore ./python
+      - run: python tools/public_sites.py

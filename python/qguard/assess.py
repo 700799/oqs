@@ -16,6 +16,11 @@ Grading scale (documented in README.md and on the site):
       TLS 1.0/1.1 enabled, weak ciphers, or no forward secrecy).
   F   Broken today, quantum computer or not: SSL 3.0, no TLS 1.2+, or
       NULL/export/anonymous cipher suites, or RSA/DH keys under 1024 bits.
+  ?   Not graded: something between the scanner and the server answered in
+      its place, so the measurements describe that and not the server.
+
+`answer` puts the same judgement as a plain yes, partly, no or unknown, and
+`limits` says what a scan from outside cannot show.
 
 Output is kept identical (keys, key order, strings) to src/assess.js.
 """
@@ -96,8 +101,9 @@ def assess(result):
         elif default_pq:
             findings.append(_finding(GOOD, "Key exchange", "Modern clients get %s" % default_group,
                                      "When a client lists post-quantum groups first (as current Chrome, Firefox, "
-                                     "Edge and Safari do), the server selects %s. Traffic recorded today cannot be "
-                                     "decrypted later by a quantum computer." % default_group))
+                                     "Edge and Safari do), the server selects %s. That protects their traffic from being "
+                                     "recorded today and decrypted later by a quantum computer. Clients without ML-KEM do "
+                                     "not get this." % default_group))
         elif client and not client.get("error") and not any(g["name"] == "X25519MLKEM768" for g in pq_groups):
             findings.append(_finding(WARN, "Key exchange", "Current browsers get a classical key exchange",
                                      "The server supports ML-KEM only through %s, which browsers do not offer. They "
@@ -386,17 +392,18 @@ def assess(result):
         verdict, summary = "Partly quantum-safe", gap
     elif kex == "pq" and grade in ("A", "B"):
         verdict = "Quantum-safe key exchange"
-        summary = ("Confidentiality is protected against harvest-now-decrypt-later. "
-                   "Authentication is still classical, like the rest of the public Web PKI."
+        summary = ("Up-to-date clients get %s, which protects their traffic even if it is recorded today. "
+                   "Older ones may not. The certificate is not quantum-safe yet, which is normal today." % default_group
                    if auth != "pq" else "Post-quantum key exchange and certificate, with configuration caveats.")
         if grade == "B":
-            summary += " Configuration issues hold the grade back."
+            summary += " Other settings hold the grade back."
     elif grade == "F":
         verdict = "Insecure today"
-        summary = "Broken against classical attackers; quantum readiness is moot until this is fixed."
+        summary = "Some connections can be broken today, without a quantum computer. Fix that first."
     else:
         verdict = "Not quantum-safe"
-        summary = "Key exchange is classical only: traffic recorded today is exposed to future quantum decryption."
+        summary = ("Every connection uses a classical key exchange, so traffic recorded today could be decrypted later "
+                   "by a quantum computer.")
 
     order = {BAD: 0, WARN: 1, GOOD: 2, INFO: 3}
     findings.sort(key=lambda f: order[f["severity"]])
@@ -413,27 +420,90 @@ def assess(result):
     missing = kex != "pq" or not (default_pq or (client and client.get("error")))
     assessment["advice"] = advice.tls(result, protocols.get("TLS 1.3")) if missing else None
     assessment["features"] = tls_features(result, assessment)
+    assessment["answer"] = _answer(verdict, kex == "pq" and not gap,
+                                   "current browsers" if http.get("status") else "current clients")
+    assessment["limits"] = _tls_limits(result)
+    if cert.get("interception"):
+        _not_measured(assessment, cert["interception"])
     return assessment
 
 
-def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary, gap=None):
+def _answer(verdict, works, who):
+    """The verdict as a plain answer to "is it quantum-safe?". `works`: those who ask get ML-KEM."""
+    if verdict == "Quantum-safe":
+        return {"value": "yes", "text": "Yes"}
+    if verdict == "Quantum-safe key exchange":
+        return {"value": "yes", "text": "Yes, for %s" % who}
+    if verdict == "Partly quantum-safe":
+        return {"value": "partly", "text": "Partly"}
+    if verdict == "Not quantum-safe":
+        return {"value": "no", "text": "No"}
+    if works:
+        return {"value": "partly", "text": "Partly, and insecure today"}
+    return {"value": "no", "text": "No, and insecure today"}
+
+
+def _not_measured(assessment, interception):
+    """Something else answered for the server: keep the facts, but do not judge the server by them."""
+    product = interception["product"]
+    assessment["grade"] = "?"
+    assessment["verdict"] = "Not measured"
+    assessment["summary"] = ("%s %s instead of the site, so this result says nothing about the site itself."
+                             % (product or "Something between the scanner and the site",
+                                "answered" if product else "seems to have answered"))
+    assessment["answer"] = {"value": "unknown", "text": "Can't tell"}
+    assessment["advice"] = None
+    assessment["findings"].insert(0, _finding(
+        WARN, "Authentication", "The connection was %sintercepted" % ("" if product else "probably "),
+        'The certificate was issued by "%s" and carries no proof of being in the public logs that browsers require of '
+        "every public certificate authority. Company networks, antivirus programs and proxies do this to read encrypted "
+        "traffic. Scan again from another network. If the site is meant to use a certificate authority of its own, the "
+        "command-line scanner accepts that with --own-ca." % interception["issuer"]))
+
+
+# Services that answer visitors on behalf of a server behind them, as named by scan.fingerprint_stack.
+FRONTS = ("Cloudflare", "Amazon CloudFront", "Fastly", "Akamai", "Vercel", "Netlify", "Azure Front Door",
+          "AWS Elastic Load Balancing", "Google Front End", "Fly.io", "Varnish")
+
+
+def _tls_limits(result):
+    """What a scan of this server cannot show, however good the grade."""
+    stack = (result.get("http") or {}).get("stack") or []
+    front = next((name for name in FRONTS if name in stack), None)
+    return [
+        "%s answers visitors for this site. Its own connection to the server behind it cannot be seen from outside, and "
+        "may not be quantum-safe." % front if front else
+        "If a proxy or load balancer answers here, its connection to the servers behind it cannot be seen from outside.",
+        "Only this one address was checked. Other names of the same organisation, such as www, login, API and mail "
+        "servers, can be set up differently.",
+    ]
+
+
+SSH_SCOPE = ("current SSH clients", ["Each session is only as safe as the client: older SSH programs fall back to a "
+                                     "classical key exchange."])
+IKE_SCOPE = ("VPN clients that support it", ["Only the first messages were exchanged. Whether real tunnels use ML-KEM "
+                                             "depends on the settings at both ends."])
+
+
+def _finish(grade, kex, auth, default_group, findings, pq_summary, classical_summary, scope, gap=None):
     if grade == "A+":
         verdict, summary = "Quantum-safe", "Post-quantum key exchange and post-quantum authentication."
     elif grade == "F":
         verdict = "Insecure today"
-        summary = "Broken against classical attackers; quantum readiness is moot until this is fixed."
+        summary = "Some connections can be broken today, without a quantum computer. Fix that first."
     elif gap:
         verdict, summary = "Partly quantum-safe", gap
     elif kex == "pq":
         verdict, summary = "Quantum-safe key exchange", pq_summary
         if grade == "B":
-            summary += " Configuration issues hold the grade back."
+            summary += " Other settings hold the grade back."
     else:
         verdict, summary = "Not quantum-safe", classical_summary
     order = {BAD: 0, WARN: 1, GOOD: 2, INFO: 3}
     findings.sort(key=lambda f: order[f["severity"]])
     return {"grade": grade, "verdict": verdict, "summary": summary, "key_exchange": kex,
-            "authentication": auth, "default_group": default_group, "findings": findings}
+            "authentication": auth, "default_group": default_group, "findings": findings,
+            "answer": _answer(verdict, kex == "pq" and not gap, scope[0]), "limits": scope[1]}
 
 
 def assess_ssh(result):
@@ -451,7 +521,7 @@ def _assess_ssh(result):
     if "kex" not in ssh:
         findings.append(_finding(BAD, "Protocols", "SSH protocol 1 only",
                                  "SSH-1 has been broken for two decades. Banner: %s" % ssh.get("banner")))
-        return _finish("F", "classical", "unknown", None, findings, "", "")
+        return _finish("F", "classical", "unknown", None, findings, "", "", SSH_SCOPE)
     if version == "1.99":
         findings.append(_finding(WARN, "Protocols", "Server still accepts SSH protocol 1",
                                  "The banner announces 1.99, meaning SSH-1 clients are accepted."))
@@ -534,8 +604,10 @@ def _assess_ssh(result):
     else:
         grade = "D" if weak_any else "C"
     return _finish(grade, kex_state, auth, default, findings,
-                   "Current OpenSSH clients negotiate a post-quantum hybrid; host keys are still classical.",
-                   "Key exchange is classical only: sessions recorded today are exposed to future quantum decryption.",
+                   "Current OpenSSH clients get a post-quantum key exchange. Older clients may not. The host keys are "
+                   "not quantum-safe yet, which is normal today.",
+                   "Every session uses a classical key exchange, so a session recorded today could be decrypted later "
+                   "by a quantum computer.", SSH_SCOPE,
                    "Post-quantum key exchange is offered but does not complete: current OpenSSH clients choose it and "
                    "may fail to connect." if pq and handshake.get("verified") is False else None)
 
@@ -555,7 +627,8 @@ def _assess_ike(result):
         findings.append(_finding(BAD, "Protocols", "Gateway answers with %s only" % ike["ike_version"],
                                  "IKEv1 is deprecated (RFC 9395) and has no post-quantum key exchange. "
                                  "Migrate to IKEv2 first."))
-        return _finish("D", "classical", "unknown", None, findings, "", "IKEv1 has no post-quantum key exchange.")
+        return _finish("D", "classical", "unknown", None, findings, "",
+                       "IKEv1 has no post-quantum key exchange.", IKE_SCOPE)
 
     negotiated = ike.get("negotiated") or {}
     mlkem = [m["name"] for m in ike["mlkem"] if m["supported"]]
@@ -618,9 +691,11 @@ def _assess_ike(result):
     else:
         grade = "D" if weak_any else "C"
     return _finish(grade, kex_state, "unknown", default, findings,
-                   "The gateway negotiates ML-KEM alongside classical Diffie-Hellman for peers that offer it.",
-                   "Key exchange is classical only: tunnel traffic recorded today is exposed to future "
-                   "quantum decryption" + (" unless peers use PPKs." if ike["ppk"] else "."))
+                   "The gateway adds ML-KEM for VPN clients that ask for it. Clients that do not ask still get a "
+                   "classical key exchange.",
+                   "The key exchange is classical only, so tunnel traffic recorded today could be decrypted later by a "
+                   "quantum computer" + (", unless the peers use post-quantum preshared keys." if ike["ppk"] else "."),
+                   IKE_SCOPE)
 
 
 # --------------------------------------------------------------------------

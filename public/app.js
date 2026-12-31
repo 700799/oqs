@@ -23,7 +23,7 @@
   }
 
   function tag(text, cls) { return h("span", { class: "tag" + (cls ? " " + cls : ""), text: text }); }
-  function gradeClass(g) { return "g-" + (g === "A+" ? "Ap" : g || "err"); }
+  function gradeClass(g) { return "g-" + (g === "A+" ? "Ap" : !g || g === "?" ? "err" : g); }
   function fmtDate(iso) {
     var d = new Date(iso);
     return isNaN(d) ? (iso || "") : d.toISOString().slice(0, 16).replace("T", " ") + " UTC";
@@ -57,7 +57,7 @@
   var KIND_CLASS = { "pq-hybrid": "good", "pq": "good", "pq-draft": "warn", "classical": "" };
 
   function category(r) {
-    if (r.status !== "ok") return "error";
+    if (r.status !== "ok" || answerOf(r).value === "unknown") return "error";
     return r.assessment.key_exchange === "pq" ? "pq" : "classical";
   }
 
@@ -119,6 +119,26 @@
     return box;
   }
 
+  // The plain answer. Results saved by a version before 2.4 have none, so their verdict stands in.
+  function answerOf(r) {
+    var a = r.assessment || {};
+    return a.answer || { value: a.key_exchange === "pq" ? (/^Partly|^Insecure/.test(a.verdict) ? "partly" : "yes") : "no", text: a.verdict };
+  }
+
+  function findingList(findings) {
+    var ul = h("ul", { class: "findings" });
+    findings.forEach(function (f) {
+      ul.appendChild(h("li", { class: "finding " + f.severity },
+        h("span", { class: "sev", text: f.severity }),
+        h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
+    });
+    return ul;
+  }
+
+  function fold(title, content) {
+    return h("details", { class: "fold" }, h("summary", { text: title }), content);
+  }
+
   function details(r) {
     var body = h("div", { class: "body" });
     if (r.status !== "ok") {
@@ -126,20 +146,27 @@
       body.appendChild(kv([["Scanned", fmtDate(r.scanned_at)], ["Address", r.address]]));
       return body;
     }
-    var a = r.assessment;
-    body.appendChild(h("p", { class: "summary-line" }, h("strong", { text: a.verdict + ". " }), a.summary));
-    body.appendChild(inventoryButton(r));
-
-    var ul = h("ul", { class: "findings" });
-    a.findings.forEach(function (f) {
-      ul.appendChild(h("li", { class: "finding " + f.severity },
-        h("span", { class: "sev", text: f.severity }),
-        h("div", null, h("strong", { text: f.title }), f.detail ? h("p", { text: f.detail }) : null)));
-    });
-    body.appendChild(ul);
+    // First the answer, the reason and the fix; everything measured is folded away below.
+    var a = r.assessment, said = answerOf(r);
+    body.appendChild(h("div", { class: "answer " + said.value }, h("strong", { text: said.text }), h("p", { text: a.summary })));
+    var problems = a.findings.filter(function (f) { return f.severity === "bad" || f.severity === "warn"; });
+    var notes = a.findings.filter(function (f) { return problems.indexOf(f) === -1; });
+    if (said.value === "unknown") { notes = problems.slice(1).concat(notes); problems = problems.slice(0, 1); }
+    if (problems.length) {
+      body.appendChild(h("h3", { text: said.value === "unknown" ? "What happened" : "What to improve" }));
+      body.appendChild(findingList(problems));
+    }
     if (a.advice) body.appendChild(adviceSection(a.advice));
+    if (a.limits && a.limits.length && said.value !== "unknown") {
+      body.appendChild(h("h3", { text: "What this scan cannot see" }));
+      var limits = h("ul", { class: "limits" });
+      a.limits.forEach(function (text) { limits.appendChild(h("li", { text: text })); });
+      body.appendChild(limits);
+    }
+    if (notes.length) {
+      body.appendChild(fold((said.value === "unknown" ? "What was measured instead (" : "What works, and other notes (") + notes.length + ")", findingList(notes)));
+    }
     if (a.features && a.features.length) {
-      body.appendChild(h("h3", { text: "Quantum-safe features" }));
       var STATUS = { yes: ["Yes", "good"], partial: ["Partly", "warn"], no: ["No", "bad"], unknown: ["Not visible", ""] };
       var list = h("div", { class: "features" });
       a.features.forEach(function (f) {
@@ -149,11 +176,14 @@
           h("p", { class: "feature-found", text: f.detail }),
           h("p", { class: "feature-what" }, h("span", { text: "What it does: " }), f.what)));
       });
-      body.appendChild(list);
+      body.appendChild(fold("Quantum-safe features, explained (" + a.features.length + ")", list));
     }
-    if (r.ssh) return sshDetails(r, body);
-    if (r.ike) return ikeDetails(r, body);
+    var tech = h("div", null, inventoryButton(r));
+    body.appendChild(fold("Technical details", (r.ssh ? sshDetails : r.ike ? ikeDetails : tlsDetails)(r, tech)));
+    return body;
+  }
 
+  function tlsDetails(r, body) {
     body.appendChild(h("h3", { text: "Protocol versions" }));
     body.appendChild(table(["Version", "Accepted", "Server response"], r.protocols.map(function (p) {
       return [p.id, h("span", { class: p.supported ? "yes" : "no", text: p.supported ? "Yes" : "No" }), p.detail || ""];
@@ -318,7 +348,7 @@
     var ok = r.status === "ok";
     var a = r.assessment || {};
     var tags = h("div", { class: "tags" });
-    if (ok) {
+    if (ok && answerOf(r).value !== "unknown") {     // those would describe whatever answered instead
       var pq = a.key_exchange === "pq";
       tags.appendChild(tag(a.default_group || (r.protocols ? "no TLS 1.3" : "no key exchange"), pq ? "good" : (a.key_exchange === "pq-draft" ? "warn" : "bad")));
       (r.protocols || []).forEach(function (p) {
@@ -335,7 +365,7 @@
       h("summary", null,
         h("span", { class: "grade " + gradeClass(ok ? a.grade : null), "aria-label": ok ? "Grade " + a.grade : "Scan error", text: ok ? a.grade : "!" }),
         h("div", null, h("div", { class: "host", text: r.target }),
-          h("div", { class: "verdict", text: ok ? a.verdict : "Scan failed: " + (r.error || "") })),
+          h("div", { class: "verdict", text: ok ? (a.answer ? "Quantum-safe? " : "") + answerOf(r).text : "Scan failed: " + (r.error || "") })),
         tags));
     // Build the heavy detail DOM only when first opened.
     el.addEventListener("toggle", function () {
@@ -349,7 +379,7 @@
     if (!r._hay) {
       var a = r.assessment || {}, http = r.http || {};
       var groups = r.tls13 ? r.tls13.groups.filter(function (g) { return g.supported; }).map(function (g) { return g.name; }) : [];
-      r._hay = [r.target, r.service, r.ssh && r.ssh.software, a.grade, { pq: "post-quantum pq", classical: "classical", error: "error" }[category(r)], a.verdict, a.default_group, http.server, (http.stack || []).join(" "), groups.join(" "),
+      r._hay = [r.target, r.service, r.ssh && r.ssh.software, a.grade, { pq: "post-quantum pq", classical: "classical", error: "error" }[category(r)], a.verdict, answerOf(r).text, a.default_group, http.server, (http.stack || []).join(" "), groups.join(" "),
         (r.protocols || []).filter(function (p) { return p.supported; }).map(function (p) { return p.id; }).join(" "), r.error]
         .join(" ").toLowerCase();
     }
@@ -382,16 +412,16 @@
   function renderSummary() {
     var results = state.report.results, counts = { pq: 0, classical: 0, error: 0 };
     results.forEach(function (r) { counts[category(r)]++; });
-    $("summary").hidden = $("chips").hidden = !results.length;
+    $("summary").hidden = $("toolbar").hidden = !results.length;
     var box = $("summary");
     box.textContent = "";
     [[results.length, "sites scanned"], [counts.pq, "with post-quantum key exchange"],
-     [counts.classical, "classical only"], [counts.error, "could not be scanned"]].forEach(function (s) {
+     [counts.classical, "classical only"], [counts.error, "could not be checked"]].forEach(function (s) {
       box.appendChild(h("div", { class: "stat" }, h("b", { text: String(s[0]) }), h("span", { text: s[1] })));
     });
     var chips = $("chips");
     chips.textContent = "";
-    [["all", "All"], ["pq", "Post-quantum"], ["classical", "Classical only"], ["error", "Errors"]].forEach(function (c) {
+    [["all", "All"], ["pq", "Post-quantum"], ["classical", "Classical only"], ["error", "Not checked"]].forEach(function (c) {
       var b = h("button", { type: "button", class: "chip", "aria-pressed": String(state.chip === c[0]), text: c[1] });
       b.addEventListener("click", function () { state.chip = c[0]; renderSummary(); render(); });
       chips.appendChild(b);

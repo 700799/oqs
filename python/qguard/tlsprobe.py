@@ -23,6 +23,7 @@ from .starttls import StartTLSError
 
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 DOWNGRADE_MARKER = b"DOWNGRD\x01"
+SCT = 18      # asks for proof that the certificate is in the public logs (RFC 6962), as browsers do
 
 REC_ALERT, REC_HANDSHAKE = 0x15, 0x16
 HS_SERVER_HELLO, HS_CERTIFICATE, HS_SERVER_KEY_EXCHANGE, HS_SERVER_HELLO_DONE = 2, 11, 12, 14
@@ -47,6 +48,7 @@ class ProbeResult:
         self.dh_bits = None        # TLS 1.2 DHE prime size
         self.kex_sig = None        # TLS 1.2 ServerKeyExchange signature scheme
         self.extensions = []       # extension ids echoed by server
+        self.sct = False           # True if the server sent proof that its certificate is publicly logged
 
     @property
     def ok(self):
@@ -98,6 +100,7 @@ def build_client_hello(host, legacy_version, ciphers, groups=None, tls13=False,
         exts += _ext(13, _vec(b"".join(struct.pack("!H", s) for s in registry.SIG_SCHEMES), 2))
         if alpn:
             exts += _ext(16, _vec(b"".join(_vec(p.encode(), 1) for p in alpn), 2))
+        exts += _ext(SCT, b"")
         if tls13:
             exts += _ext(43, _vec(struct.pack("!H", 0x0304), 1))  # supported_versions
             exts += _ext(45, _vec(b"\x01", 1))                    # psk_key_exchange_modes: psk_dhe_ke
@@ -146,6 +149,8 @@ def _parse_server_hello(body, res):
         res.extensions.append(etype)
         if etype == 43 and len(data) >= 2:
             res.version = struct.unpack("!H", data[:2])[0]
+        elif etype == SCT and len(data) > 2:
+            res.sct = True
         elif etype == 51 and len(data) >= 2:
             res.group = struct.unpack("!H", data[:2])[0]
             if len(data) > 4:

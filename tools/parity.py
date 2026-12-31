@@ -77,6 +77,7 @@ def tls():
                                              large_hello=pick(["ok", "ok", "split", "size", None]),
                                              error=pick([None, None, "alert: handshake_failure"])) for _ in range(3)]),
         "certificate": {"trusted": pick([True, True, None, False]), "trust_error": pick([None, "bad"]),
+                        "interception": pick([None] * 8 + [{"issuer": "Zscaler Root CA", "product": "Zscaler"}, {"issuer": "x", "product": None}]),
                         "chain": pick([[], [certificate(i) for i in range(rnd.randint(1, 3))], [{"error": "x"}]])},
         "http": pick([None, {"status": 200, "hsts": pick([None, "x"]), "http3": maybe(.6),
                                "stack": pick([[], [], ["nginx"], ["Apache httpd"], ["Cloudflare", "nginx"], ["Caddy", "Varnish"], ["Envoy"]])}]),

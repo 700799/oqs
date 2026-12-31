@@ -13,7 +13,7 @@ import * as quicprobe from './quicprobe.js';
 import { MODERN_GROUPS, canHandshake, fetchCertificates, isPostQuantumHandshake } from './tls13.js';
 import { hex } from './bytes.js';
 
-export const VERSION = '2.3.0';
+export const VERSION = '2.4.0';
 const ALL_GROUPS = [...registry.GROUPS.keys()];
 const isPq = (g) => registry.PQ_KINDS.includes(registry.groupKind(g));
 const PQ_GROUPS = ALL_GROUPS.filter(isPq);
@@ -166,8 +166,8 @@ export function fingerprintStack(headers) {
 }
 
 export class Scanner {
-  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
-    Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, userAgent });
+  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, ownCa = false, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
+    Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, ownCa, userAgent });
     this.address = null;
     this.banner = null;
     // Hosting platforms cap outbound connections per request; stay under the cap.
@@ -177,6 +177,7 @@ export class Scanner {
     this.slots = proto in starttls.PROTOCOLS ? 2 : Math.min(net.maxParallel ?? 4, 4);
     this.waiting = [];
     this.alpn = ['h2', 'http/1.1'];    // emptied when the server turns out not to speak HTTP
+    this.logged = false;     // proof that the certificate is publicly logged came with a handshake
     this.publicKeys = [];    // every ephemeral Diffie-Hellman value the server sent, to spot reuse
     this.prelude = proto in starttls.PROTOCOLS
       ? async (stream) => { this.banner = (await starttls.upgrade(stream, proto)) || this.banner; } : null;
@@ -314,6 +315,7 @@ export class Scanner {
       info.ciphers.push(registry.describeCipher(res.cipher));
       remaining = remaining.filter((c) => c !== res.cipher);
       if (!certs.length) certs = res.certs;
+      if (res.sct) this.logged = true;
       if (version === 0x0303) info.downgrade_marker = Boolean(info.downgrade_marker || res.marker);
       if (res.kexCurve != null && info.default_curve === null) info.default_curve = registry.groupName(res.kexCurve);
       if (res.dhBits && (info.dh_bits === null || res.dhBits < info.dh_bits)) info.dh_bits = res.dhBits;
@@ -347,6 +349,7 @@ export class Scanner {
     }
     if (!got) throw Object.assign(new Error('connection budget spent'), { unknown: true });
     if (got.serverPublic) this.publicKeys.push(hex(got.serverPublic));
+    if (got.sct) this.logged = true;
     return got;
   }
 
@@ -622,7 +625,8 @@ export class Scanner {
     if (!conn.version && legacy[0]?.ciphers.length) Object.assign(conn, { version: legacy[0].version, cipher: legacy[0].ciphers[0].name });
     const chain = await x509.describeChain(certs);
     result.connection = conn;
-    result.certificate = { chain, ...this.trust(chain, platform), source: ders.length ? 'handshake' : certs.length ? 'TLS 1.2 flight' : null };
+    result.certificate = { chain, ...this.trust(chain, platform), source: ders.length ? 'handshake' : certs.length ? 'TLS 1.2 flight' : null,
+      interception: x509.interception(chain[0], this.host, this.logged, this.ownCa || !isPublicAddress(this.address)) };
     result.http = http;
     result.http3 = http3;
     result.other_addresses = others;

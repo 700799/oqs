@@ -1,6 +1,6 @@
 // Unit and loopback integration tests. Run: npm test
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import nodeCrypto from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,7 +24,7 @@ import * as mlkem from '../src/mlkem.js';
 import * as sha3 from '../src/sha3.js';
 import { fetchCertificates } from '../src/tls13.js';
 import { fromHex } from '../src/bytes.js';
-import { denied, fingerprintStack, isPublicAddress, parseTarget, scan, targetKey } from '../src/scan.js';
+import { Scanner, denied, fingerprintStack, isPublicAddress, parseTarget, scan, targetKey } from '../src/scan.js';
 import * as chacha from '../src/chacha.js';
 import * as quicprobe from '../src/quicprobe.js';
 import { faultyProxy, ikeServer, makeCert, quicServer, sshServer, tlsServer } from './helpers.mjs';
@@ -264,7 +264,24 @@ describe('abuse guards', () => {
     try {
       assert.deepEqual(await cli('www.blocked.example', '--denylist', join(dir, 'deny.txt')).then(([code, err]) => [code, /on the deny list/.test(err)]), [2, true]);
     } finally { rmSync(dir, { recursive: true }); }
-    assert.match((await cli('localhost'))[1], /public address/);
+    const [code, text] = await cli('localhost');
+    assert.deepEqual([code, /public address/.test(text)], [1, true]);
+    assert.equal((await cli('localhost', '--ignore-errors'))[0], 0);
+    assert.deepEqual(await cli(), [2, 'no targets to scan; try: qguard example.com\n']);
+  });
+
+  it('explains results on the command line', async () => {
+    const [old, good] = await Promise.all([sshServer('SSH-2.0-OpenSSH_8.9p1', { kex: ['curve25519-sha256'] }), sshServer('SSH-2.0-OpenSSH_10.0', { kex: ['mlkem768x25519-sha256'] })]);
+    const options = ['--protocols', 'ssh', '--any-port', '--allow-private'];
+    const cli = (...args) => run(process.execPath, ['bin/qguard.mjs', ...args, ...options]).then((out) => [0, out.stdout], (err) => [err.code, err.stdout]);
+    try {
+      const target = `ssh://127.0.0.1:${old.port}`, [code, text] = await cli(target);
+      assert.equal(code, 0);                                    // a bad grade is a result, not a failure
+      assert.match(text, /C   No  .*\n    Why: Every session.*\n    - No post-quantum key exchange\n    Fix: .*\n      OpenSSH, sshd_config .*:\n        KexAlgorithms \^mlkem768x25519-sha256\n$/);
+      assert.match((await cli(target, '--brief'))[1], /^ssh:[^\n]*\n$/);
+      assert.match((await cli(`ssh://127.0.0.1:${good.port}`))[1], /^ssh:\S+ +A   Yes, for current SSH clients +kex=mlkem768x25519-sha256 *\n$/);
+      assert.deepEqual((await cli(target, 'not_a_host!', '--brief'))[0], 1);        // one of the two was never scanned
+    } finally { await Promise.all([old.close(), good.close()]); }
   });
 });
 
@@ -663,6 +680,67 @@ describe('advice', () => {
   });
 });
 
+describe('interception', () => {
+  const ders = (pem) => [...pem.matchAll(/-----BEGIN CERTIFICATE-----([^-]+)-----END/g)].map((m) => new Uint8Array(Buffer.from(m[1], 'base64')));
+  const leaf = async (name, options) => x509.describe(ders(makeCert(name, options).cert)[0]);
+
+  it('tells a made-up certificate from one a public authority issued', async () => {
+    const box = await leaf('site.example', { issuer: 'Office Proxy CA' });
+    assert.deepEqual(x509.interception(box, 'site.example', false, false), { issuer: 'Office Proxy CA', product: null });
+    assert.equal(x509.interception(box, 'site.example', true, false), null);                    // the proof came with the handshake
+    assert.equal(x509.interception(box, 'site.example', false, true), null);                    // a certificate authority of its own is expected
+    assert.equal(x509.interception(box, 'other.example', false, false), null);                  // such boxes use the right name
+    const real = await leaf('site.example', { issuer: 'Office Proxy CA', sct: true });
+    assert.deepEqual([real.sct, box.sct, x509.interception(real, 'site.example', false, false)], [true, false, null]);
+    assert.equal(x509.interception(await leaf('site.example'), 'site.example', false, false), null);                                     // self-signed: said elsewhere
+    assert.equal(x509.interception(await leaf('site.example', { issuer: 'Old CA', days: -3 }), 'site.example', false, false), null);     // from before the logs
+    for (const own of [false, true]) {
+      assert.deepEqual(x509.interception(await leaf('site.example', { issuer: 'Zscaler Root CA' }), 'site.example', false, own), { issuer: 'Zscaler Root CA', product: 'Zscaler' });
+    }
+    for (const none of [undefined, { error: 'x' }]) assert.equal(x509.interception(none, 'site.example', false, false), null);
+  });
+
+  it('reads the proof from the handshake', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'qguard-'));
+    const proof = Buffer.from('00001180' + '0012' + '0007' + '0005' + '0003616263', 'hex');     // for TLS 1.2 and TLS 1.3 servers
+    const { key, cert } = makeCert();
+    writeFileSync(join(dir, 'server.pem'), key + cert);
+    writeFileSync(join(dir, 'info.pem'), `-----BEGIN SERVERINFOV2 FOR CT-----\n${proof.toString('base64')}\n-----END SERVERINFOV2 FOR CT-----\n`);
+    try {
+      // Only the step that reads the certificate: s_server answers one connection at a time.
+      const tls13 = (s) => s.exchange({ groups: [0x001d] }), tls12 = (s) => s.legacy(0x0303), info = ['-serverinfo', 'info.pem'];
+      for (const [step, args, logged] of [[tls13, info, true], [tls12, info, true], [tls13, [], false], [tls12, [], false]]) {
+        const probe = netmod.createServer().listen(0, '127.0.0.1');
+        await new Promise((resolve) => probe.once('listening', resolve));
+        const { port } = probe.address();
+        await new Promise((resolve) => probe.close(resolve));
+        const server = spawn('openssl', ['s_server', '-accept', `127.0.0.1:${port}`, '-cert', 'server.pem', '-www', ...args], { cwd: dir, stdio: 'ignore' });
+        const missing = await new Promise((resolve) => { server.once('error', () => resolve(true)); setTimeout(() => resolve(false), 400); });
+        if (missing) return t.skip('needs the openssl command');
+        const scanner = new Scanner(node, { host: 'localhost', port, ...local });
+        scanner.address = '127.0.0.1';
+        try { assert.ok(await step(scanner)); } finally { server.kill(); }
+        assert.equal(scanner.logged, logged);
+      }
+    } finally { rmSync(dir, { recursive: true }); }
+  });
+
+  it('gives no grade when something else answered', async () => {
+    const server = await tlsServer(makeCert('localhost', { issuer: 'Zscaler Intermediate Root CA' }));
+    try {
+      const r = await scan(node, `localhost:${server.port}`, local), a = r.assessment;
+      assert.deepEqual([a.grade, a.verdict, a.answer, a.advice], ['?', 'Not measured', { value: 'unknown', text: "Can't tell" }, null]);
+      assert.deepEqual([a.findings[0].title, a.findings[0].severity], ['The connection was intercepted', 'warn']);
+      assert.match(a.summary, /^Zscaler answered instead of the site/);
+      const args = ['bin/qguard.mjs', `localhost:${server.port}`, '--allow-private', '--any-port'];
+      const failed = await run(process.execPath, args).then(() => null, (err) => err);
+      assert.equal(failed?.code, 1);
+      assert.match(failed.stdout, /\?   Can't tell .*\n    Why: Zscaler answered.*\n.*issued by "Zscaler Intermediate Root CA"\n    Try: /);
+      assert.match((await run(process.execPath, [...args, '--ignore-errors'])).stdout, /Can't tell/);
+    } finally { await server.close(); }
+  });
+});
+
 describe('grading of what browsers really get', () => {
   const chain = (over = {}) => [{ subject_cn: 'x', key_type: 'RSA', key_bits: 2048, key_post_quantum: false, signature_algorithm: 'sha256WithRSAEncryption',
     signature_post_quantum: false, not_after: new Date(Date.now() + 90 * 86400e3).toISOString(), self_signed: false, is_ca: false, ...over }];
@@ -681,6 +759,26 @@ describe('grading of what browsers really get', () => {
   }
   const look = (over) => { const a = assess(healthy(over)); return { grade: a.grade, titles: a.findings.filter((f) => ['warn', 'bad'].includes(f.severity)).map((f) => f.title),
     status: Object.fromEntries(a.features.map((f) => [f.id, f.status])), a }; };
+
+  it('answers plainly, and says what it cannot see', () => {
+    const says = (over) => { const { answer } = assess(healthy(over)); return [answer.value, answer.text]; };
+    const classical = { version: 'TLS 1.3', group: 'x25519', kind: 'classical', large_hello: 'ok', error: null };
+    const none = { groups: [{ name: 'x25519', kind: 'classical', supported: true }], selected_pq_first: 'x25519', selected_pq_first_kind: 'classical', pq_enforced: false, pq_handshake: null };
+    const broken = { ciphers: [registry.describeCipher(0xc030), registry.describeCipher(0x0002)] };
+    assert.deepEqual(says(), ['yes', 'Yes, for current browsers']);
+    assert.deepEqual(says({ http: null }), ['yes', 'Yes, for current clients']);
+    assert.deepEqual(says({ certs: chain({ key_type: 'ML-DSA-65', key_bits: null, key_post_quantum: true, signature_algorithm: 'ML-DSA-65', signature_post_quantum: true }) }), ['yes', 'Yes']);
+    assert.deepEqual(says({ modern_client: classical }), ['partly', 'Partly']);
+    assert.deepEqual(says({ http3: { port: 443, group: 'x25519', kind: 'classical', error: null } }), ['partly', 'Partly']);
+    assert.deepEqual(says({ modern_client: classical, tls13: none }), ['no', 'No']);
+    assert.deepEqual(says({ tls12: broken }), ['partly', 'Partly, and insecure today']);
+    assert.deepEqual(says({ tls12: broken, modern_client: classical }), ['no', 'No, and insecure today']);
+    const limits = (stack) => assess(healthy({ http: { status: 200, stack } })).limits;
+    assert.match(limits(['Cloudflare', 'nginx'])[0], /^Cloudflare answers visitors for this site\. .* cannot be seen from outside/);
+    assert.match(limits(['nginx'])[0], /^If a proxy or load balancer answers here/);
+    assert.match(limits([])[1], /^Only this one address was checked/);
+    assert.doesNotMatch(JSON.stringify(assess(healthy())), /cannot be decrypted/);              // true only for clients with ML-KEM
+  });
 
   it('has nothing to say against a healthy server', () => {
     const { grade, titles, status } = look();

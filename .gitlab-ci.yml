@@ -61,6 +61,7 @@ pages:
       --protocols "$PROTOCOLS"
       --max-adhoc 10
       --cooldown 30
+      --ignore-errors
       --output public/data/results.json
       $MODE
   artifacts:

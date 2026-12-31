@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
 from . import registry
-from .tlsprobe import ProbeResult, _ext, _is_ip, _parse_server_hello, _recv_exact, _vec
+from .tlsprobe import SCT, ProbeResult, _ext, _is_ip, _parse_server_hello, _recv_exact, _vec
 
 try:
     from cryptography.hazmat.primitives.asymmetric import mlkem
@@ -138,6 +138,7 @@ def _client_hello(host, groups, shares, modern, alpn):
     exts += _ext(13, _vec(_u16s(_MODERN_SIGNATURES if modern else registry.SIG_SCHEMES), 2))
     if alpn:
         exts += _ext(16, _vec(b"".join(_vec(p.encode(), 1) for p in alpn), 2))
+    exts += _ext(SCT, b"")
     exts += _ext(43, _vec(_u16s([0x0304, 0x0303] if modern else [0x0304]), 1))
     exts += _ext(45, _vec(b"\x01", 1))
     exts += _ext(51, _vec(b"".join(struct.pack("!H", g) + _vec(shares[g].public, 2) for g in groups if g in shares), 2))
@@ -173,7 +174,7 @@ def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude
     two pieces, as happens on real networks because it does not fit one packet.
 
     Returns {"version", "group", "group_code", "cipher", "alpn", "signature",
-    "server_public", "certs" (DER list)}. Raises OSError, EOFError or ValueError
+    "server_public", "certs" (DER list), "sct"}. Raises OSError, EOFError or ValueError
     (HandshakeError when the server's answer is the reason)."""
     if modern:
         groups = MODERN_GROUPS
@@ -211,7 +212,7 @@ def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude
         _parse_server_hello(server_hello[4:], res)
         out = {"version": "TLSv1.3", "group": None if res.group is None else registry.group_name(res.group),
                "group_code": res.group, "cipher": registry.cipher_name(res.cipher), "alpn": None, "signature": None,
-               "server_public": None, "certs": []}
+               "server_public": None, "certs": [], "sct": False}
         if res.version != 0x0304:
             if modern:
                 return dict(out, version=registry.VERSIONS.get(res.version, "unknown"))
@@ -278,7 +279,13 @@ def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude
                         n = int.from_bytes(msg[p:p + 3], "big")
                         out["certs"].append(msg[p + 3:p + 3 + n])
                         p += 3 + n
-                        p += 2 + struct.unpack("!H", msg[p:p + 2])[0]
+                        end = p + 2 + struct.unpack("!H", msg[p:p + 2])[0]
+                        p += 2
+                        while p + 4 <= end:
+                            ext_type, n = struct.unpack("!HH", msg[p:p + 4])
+                            out["sct"] = out["sct"] or (ext_type == SCT and n > 2)
+                            p += 4 + n
+                        p = end
                 elif mtype == 15:                    # CertificateVerify: last thing we need
                     scheme = struct.unpack("!H", msg[:2])[0]
                     out["signature"] = registry.SIG_SCHEMES.get(scheme, "0x%04X" % scheme)

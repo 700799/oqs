@@ -8,6 +8,10 @@ from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, ed25519, r
 
 from . import registry
 
+# The extension that proves a certificate is in the public logs (1.3.6.1.4.1.11129.2.4.2), as it is encoded. Looked
+# for directly, because the library reads all extensions or none: one it cannot parse would hide this one.
+SCT_OID = bytes.fromhex("060a2b06010401d679020402")
+
 
 def _name(name):
     try:
@@ -98,6 +102,7 @@ def describe(der):
         "signature_post_quantum": sig_pq,
         "san": sans[:50],
         "san_count": len(sans),
+        "sct": SCT_OID in cert.tbs_certificate_bytes,
         "sha256": hashlib.sha256(der).hexdigest(),
     }
 
@@ -123,6 +128,37 @@ def problem(leaf, host):
     if not _name_matches(host, leaf["san"] or ([leaf["subject_cn"]] if leaf["subject_cn"] else [])):
         return "certificate is not valid for %s" % host
     return None
+
+
+# Products that open TLS connections to inspect them, by the name they put in the certificates they make up.
+# The JavaScript scanner has the same list in src/x509.js.
+INSPECTORS = [
+    ("zscaler", "Zscaler"), ("fortinet", "Fortinet"), ("fortigate", "Fortinet"), ("palo alto", "Palo Alto Networks"),
+    ("netskope", "Netskope"), ("goskope", "Netskope"), ("blue coat", "Blue Coat"), ("cisco umbrella", "Cisco Umbrella"),
+    ("sophos", "Sophos"), ("check point", "Check Point"), ("watchguard", "WatchGuard"), ("sonicwall", "SonicWall"),
+    ("barracuda", "Barracuda"), ("forcepoint", "Forcepoint"), ("websense", "Forcepoint"), ("iboss", "iboss"),
+    ("securly", "Securly"), ("lightspeed", "Lightspeed Systems"), ("cloudflare for teams", "Cloudflare Gateway"),
+    ("gateway ca - cloudflare", "Cloudflare Gateway"), ("kaspersky", "Kaspersky"), ("avast", "Avast"), ("avg web/mail", "AVG"),
+    ("eset ssl", "ESET"), ("bitdefender", "Bitdefender"), ("adguard", "AdGuard"), ("mitmproxy", "mitmproxy"),
+    ("fiddler", "Fiddler"), ("charles proxy", "Charles Proxy"), ("portswigger", "Burp Suite"),
+]
+
+
+def interception(leaf, host, logged, own_ca):
+    """Did something between the scanner and the site answer in its place? Such a box makes up a
+    certificate for the right name, but cannot put it in the public logs that browsers require of
+    every public certificate authority. `logged`: proof of that came with the handshake. `own_ca`:
+    the site is expected to use a certificate authority of its own, so only a known product counts.
+    Returns {"issuer", "product"} or None."""
+    if not leaf or "error" in leaf or leaf["self_signed"] or logged or leaf["sct"]:
+        return None
+    if not _name_matches(host, leaf["san"] or ([leaf["subject_cn"]] if leaf["subject_cn"] else [])):
+        return None
+    issuer = leaf["issuer"].lower()
+    product = next((name for needle, name in INSPECTORS if needle in issuer), None)
+    if not product and (own_ca or datetime.fromisoformat(leaf["not_after"]) < datetime.now(timezone.utc)):
+        return None
+    return {"issuer": leaf["issuer_cn"] or leaf["issuer"], "product": product}
 
 
 def describe_chain(ders):
