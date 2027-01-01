@@ -74,7 +74,33 @@ Environment variables (Worker: `[vars]` in `wrangler.toml` or `wrangler secret p
 | `SCAN_DIFFICULTY` | Proof-of-work difficulty in bits (default 16) |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | Use Cloudflare Turnstile instead of the built-in image CAPTCHA |
 
+## Where a scan comes from
+
+Straight from the server that runs the page (Vercel, Cloudflare, your own) or the
+CI job. There is no relay, proxy or third-party scanning service in between, and
+that is on purpose: a relay sees and can change the traffic, so its answer would
+not be proof of anything. Two consequences:
+
+* A site that blocks the host's addresses cannot be scanned from there. Use the
+  command line from another network for a second opinion.
+* A Cloudflare Worker cannot open connections to sites behind Cloudflare. Vercel
+  or your own server can, so prefer those for a public scanner.
+
+Lost connections are tried again, and so are failed DNS lookups and up to four
+addresses. A server that answers too slowly cannot hold a scan open: each
+connection has a time limit, and the web version stops a scan after 35 seconds.
+If the key exchange was not fully measured by then, it reports a failure
+instead of half an answer.
+
 ## Bot and abuse protection
+
+Nothing on the public internet is bot-proof. These measures make abuse slow and
+expensive, and keep it from hurting the sites that are scanned.
+
+**Before you open the page to the public,** do two things that the code cannot
+do by itself: switch on Turnstile (the two settings above), because programs can
+read the built-in image, and add a rate-limit rule for `/api/scan` in the host's
+firewall, because the limits below are counted per running instance.
 
 Applied to every scan request from the page, in this order:
 
@@ -83,12 +109,13 @@ Applied to every scan request from the page, in this order:
 * **Target policy:** host names only, each protocol's standard ports only (so it
   is not a port prober), `denylist.txt` (subdomains included), and only the
   protocol families in `PUBLIC_PROTOCOLS`.
-* **Rate limits:** 5 scans per visitor and 40 overall per five minutes.
+* **Rate limits:** 5 scans per visitor and 40 overall per five minutes. A whole
+  IPv6 network (/64) counts as one visitor.
 * **Proof of work:** the browser must solve a signed, single-use puzzle that
   expires in ten minutes; about a second for a person, expensive in bulk.
 * **CAPTCHA:** the visitor types five characters from a generated, distorted
-  image (`src/captcha.js`). Built in: no account, no third party, one guess per
-  image. It stops casual bots; it will not stop someone running OCR, and it is
+  image (`src/captcha.js`). Built in: no account, no third party. An image
+  belongs to one puzzle, so it is good for one guess and one scan. It stops casual bots; it will not stop someone running OCR, and it is
   not usable without sight. For a stronger and accessible check, set the two
   Turnstile settings and Cloudflare Turnstile replaces the image.
 * **Public addresses only:** a target is refused unless it resolves to a globally
@@ -96,7 +123,8 @@ Applied to every scan request from the page, in this order:
   link-local or cloud metadata addresses. The check is made on the address
   actually connected to.
 * **Cache:** a repeat scan of the same host within 30 minutes returns the stored
-  result.
+  result (one minute after a failed scan). People who ask for the same host at
+  the same time share one scan.
 * **Identifiable:** the single HTTP request carries a `qguard` User-Agent.
 * **Output handling:** the page renders server-supplied strings as text only.
 

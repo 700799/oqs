@@ -17,6 +17,7 @@ import ipaddress
 import os
 import socket
 import struct
+import time
 
 from . import registry
 from .starttls import StartTLSError
@@ -113,6 +114,25 @@ def build_client_hello(host, legacy_version, ciphers, groups=None, tls13=False,
     handshake = b"\x01" + _vec(body, 3)
     record_version = min(legacy_version, 0x0301) if legacy_version > 0x0300 else 0x0300
     return struct.pack("!BHH", REC_HANDSHAKE, record_version, len(handshake)) + handshake
+
+
+class Timed:
+    """A socket whose reads share one time limit, twice that of a single read.
+
+    Otherwise a server that sends a byte now and then could hold a scan open for ever."""
+
+    def __init__(self, sock, timeout):
+        self._sock, self._timeout, self._end = sock, timeout, time.monotonic() + 2 * timeout
+
+    def recv(self, size):
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        self._sock.settimeout(min(self._timeout, left))
+        return self._sock.recv(size)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
 
 
 def _recv_exact(sock, n):
@@ -251,7 +271,7 @@ def probe(address, port, host, hello, timeout=8.0, full_flight=False, retries=1,
     for _ in range(retries + 1):
         try:
             with socket.create_connection((address, port), timeout=timeout) as sock:
-                sock.settimeout(timeout)
+                sock = Timed(sock, timeout)
                 if prelude:
                     prelude(sock)
                 sock.sendall(hello)

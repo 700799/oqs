@@ -432,7 +432,7 @@ describe('web api', () => {
   /** A request body that passes every check, with a CAPTCHA whose answer we chose. */
   async function ticket(target, answer = 'ACDEH') {
     const info = (await call('GET')).body;
-    return { target, challenge: info.challenge, nonce: await solve(info.challenge, info.difficulty), captcha_id: await captcha.sign(secret, 'ACDEH'), captcha: answer };
+    return { target, challenge: info.challenge, nonce: await solve(info.challenge, info.difficulty), captcha_id: await captcha.sign(secret, 'ACDEH', info.challenge), captcha: answer };
   }
   before(() => { webapi.reset(); calls = []; });
 
@@ -474,14 +474,68 @@ describe('web api', () => {
     const wrong = await call('POST', await ticket('d.example', 'WRONG'));
     assert.deepEqual([wrong.status, wrong.body.captcha_failed], [403, true]);
     assert.equal((await call('POST', await ticket('d.example', ' acd eh '))).status, 200);                          // case and spaces ignored
-    const old = await captcha.sign(secret, 'ACDEH', Date.now() / 1000 - 3600);
-    assert.match(await captcha.verify(secret, old, 'ACDEH', 600), /expired/);
-    assert.equal(await captcha.verify(secret, await captcha.sign(secret, 'ACDEH'), 'ACDEH', 600), null);
-    assert.match(await captcha.verify(new TextEncoder().encode('other'), await captcha.sign(secret, 'ACDEH'), 'ACDEH', 600), /did not match/);
+    const old = await captcha.sign(secret, 'ACDEH', 'p', Date.now() / 1000 - 3600);
+    assert.match(await captcha.verify(secret, old, 'ACDEH', 'p', 600), /expired/);
+    assert.equal(await captcha.verify(secret, await captcha.sign(secret, 'ACDEH', 'p'), 'ACDEH', 'p', 600), null);
+    assert.match(await captcha.verify(new TextEncoder().encode('other'), await captcha.sign(secret, 'ACDEH', 'p'), 'ACDEH', 'p', 600), /did not match/);
     assert.match(captcha.randomText(), new RegExp(`^[${captcha.ALPHABET}]{${captcha.LENGTH}}$`));
   });
 
+  it('accepts each CAPTCHA image once, for one guess', async () => {
+    webapi.reset();
+    const first = await ticket('once.example'), second = await ticket('twice.example');
+    assert.equal((await call('POST', first)).status, 200);
+    assert.equal((await call('POST', { ...second, captcha_id: first.captcha_id })).body.captcha_failed, true);     // a solved image with a new puzzle
+    assert.match((await call('POST', second)).body.error, /already used/);
+    const wrong = await ticket('guess.example', 'AAAAA'), fresh = await ticket('guess.example');
+    assert.equal((await call('POST', wrong)).body.captcha_failed, true);
+    assert.equal((await call('POST', { ...fresh, captcha_id: wrong.captcha_id })).body.captcha_failed, true);     // a second guess
+  });
+
+  it('counts a whole IPv6 network as one visitor', async () => {
+    webapi.reset();
+    assert.deepEqual(['203.0.113.9', '::ffff:203.0.113.9', '2001:DB8:1:2::9', '2001:db8:1:2:aa:bb:cc:dd', '2001:db8::1', '::1', 'unknown'].map(webapi.visitor),
+      ['203.0.113.9', '203.0.113.9', '2001:db8:1:2', '2001:db8:1:2', '2001:db8:0:0', '0:0:0:0', 'unknown']);
+    const statuses = [];
+    for (let i = 1; i <= 6; i++) statuses.push((await call('POST', { target: `v${i}.example` }, { clientIp: `2001:db8:1:2::${i}` })).status);
+    assert.deepEqual(statuses, [403, 403, 403, 403, 403, 429]);
+    assert.equal((await call('POST', { target: 'v7.example' }, { clientIp: '2001:db8:1:3::1' })).status, 403);
+  });
+
+  it('shares a running scan and soon retries a failed one', async (t) => {
+    webapi.reset();
+    let runs = 0, finish, outcome = { status: 'error', error: 'timeout' };
+    const slow = async () => { runs++; await new Promise((go) => { finish = go; }); return outcome; };
+    const tickets = [await ticket('busy.example'), await ticket('busy.example')];
+    const both = tickets.map((body) => call('POST', body, { scanner: slow }));
+    for (let i = 0; i < 400 && !finish; i++) await new Promise((go) => setTimeout(go, 5));
+    assert.ok(finish, 'the scan has started');
+    await new Promise((go) => setTimeout(go, 30));
+    finish();
+    assert.deepEqual((await Promise.all(both)).map((r) => [r.status, r.body.result.error]), [[200, 'timeout'], [200, 'timeout']]);
+    assert.equal(runs, 1);
+    assert.equal((await call('POST', { target: 'busy.example' })).body.cached, true);
+    const later = Date.now() + 61_000, body = await ticket('busy.example');
+    t.mock.method(Date, 'now', () => later);
+    assert.deepEqual([(await call('POST', body)).body.cached, (await call('POST', { target: 'busy.example' })).body.cached], [false, true]);
+    await assert.rejects(call('POST', await ticket('crash.example'), { scanner: async () => { throw new Error('x'); } }));
+    assert.equal((await call('POST', await ticket('crash.example'))).status, 200);          // a crash leaves nothing behind
+  });
+
+  it('refuses to run on Vercel without a secret', async (t) => {
+    const { SCAN_SECRET, VERCEL } = process.env;
+    t.after(() => { for (const [k, v] of Object.entries({ SCAN_SECRET, VERCEL })) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+    const { default: handler } = await import('../api/scan.js');
+    const get = async () => { const out = {}; await handler({ method: 'GET', headers: {}, socket: {} }, { writeHead: (s) => { out.status = s; }, end: (d) => { out.body = JSON.parse(d); } }); return out; };
+    process.env.VERCEL = '1'; delete process.env.SCAN_SECRET;
+    const bare = await get();
+    assert.deepEqual([bare.status, /SCAN_SECRET/.test(bare.body.error)], [503, true]);
+    process.env.SCAN_SECRET = 'x';
+    assert.equal((await get()).status, 200);
+  });
+
   it('applies the target policy', async () => {
+    webapi.reset();
     assert.match((await call('POST', { target: 'smtp://mx.example' })).body.error, /STARTTLS scanning is not enabled/);
     assert.match((await call('POST', { target: 'a.example:8080' })).body.error, /not a standard port/);
     assert.equal((await call('POST', { target: 'www.example.mil' })).status, 403);
@@ -1105,6 +1159,46 @@ describe('loopback tls', () => {
     const plain = await check({}, 'plain');
     assert.equal(plain.status, 'error');
     assert.match(plain.error, /does not offer STARTTLS/);
+  });
+
+  it('does not wait for ever for a server that drips bytes', { timeout: 10_000 }, async () => {
+    const drip = netmod.createServer((socket) => {
+      socket.on('error', () => {});
+      socket.write(Buffer.from([0x16, 3, 3, 0x40, 0]));                  // a record of 16 KB, one byte at a time
+      const stop = Date.now() + 5000;                                     // ends by itself if the scanner does not give up
+      const timer = setInterval(() => { if (Date.now() < stop) socket.write(Buffer.from([2])); else socket.destroy(); }, 50);
+      socket.on('close', () => clearInterval(timer));
+    });
+    await new Promise((resolve) => drip.listen(0, '127.0.0.1', resolve));
+    const r = await scan(node, `127.0.0.1:${drip.address().port}`, { allowPrivate: true, timeoutMs: 200 });
+    await new Promise((resolve) => { drip.close(resolve); drip.closeAllConnections?.(); });
+    assert.match(r.error, /No TLS handshake succeeded \(timeout\)/);
+  });
+
+  it('stops in time, and then gives no half answer', async () => {
+    const server = await tlsServer(pem, {});
+    open.push(server);
+    const late = await scan(node, `localhost:${server.port}`, { ...local, deadlineMs: -1 });
+    assert.deepEqual([late.status, late.assessment], ['error', undefined]);
+    assert.match(late.error, /too slowly/);
+    class Halfway extends Scanner { async modernClient() { const out = await super.modernClient(); this.end = 0; return out; } }
+    const half = await new Halfway(node, { host: 'localhost', port: server.port, ...local }).run();
+    assert.match(half.error, /too slowly/);
+    class Nearly extends Scanner { async handshake(...args) { const out = await super.handshake(...args); this.end = 0; return out; } }
+    const nearly = await new Nearly(node, { host: 'localhost', port: server.port, ...local }).run();
+    assert.deepEqual([nearly.status, nearly.truncated, nearly.assessment.answer.value], ['ok', true, (await check({})).assessment.answer.value]);
+    assert.match(nearly.assessment.limits.at(-1), /stopped before its last checks/);
+  });
+
+  it('asks a resolver with hiccups again', async () => {
+    const server = await tlsServer(pem, {});
+    open.push(server);
+    let asked = 0;
+    const fail = (code, times) => ({ ...node, resolve: async (host) => { if (asked++ < times) throw Object.assign(new Error(code), { code }); return node.resolve(host); } });
+    assert.equal((await scan(fail('EAI_AGAIN', 1), `localhost:${server.port}`, local)).status, 'ok');
+    asked = 0;
+    assert.match((await scan(fail('ENOTFOUND', 9), `localhost:${server.port}`, local)).error, /DNS lookup failed: ENOTFOUND/);
+    assert.equal(asked, 1);
   });
 
   it('reports non-TLS services and closed ports', async () => {

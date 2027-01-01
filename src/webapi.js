@@ -12,7 +12,8 @@
 //   5. CAPTCHA: the visitor types the characters from a generated image
 //      (captcha.js), or passes Cloudflare Turnstile instead when
 //      TURNSTILE_SECRET and TURNSTILE_SITE_KEY are set
-//   6. the scanner's own rules: public addresses only, results cached 30 minutes
+//   6. the scanner's own rules: public addresses only, results cached 30 minutes,
+//      people asking for the same site at the same time share one scan
 //
 // Settings (environment variables, or Worker vars/secrets):
 //   SCAN_SECRET          signs puzzles; required wherever more than one instance runs
@@ -29,13 +30,16 @@ import { denied, family, parseTarget, portAllowed, scan, targetKey } from './sca
 
 export const CHALLENGE_TTL = 600;        // seconds a puzzle and CAPTCHA image stay valid
 export const CACHE_TTL = 30 * 60;        // seconds a result is reused
+const RETRY_TTL = 60;                    // a failed or cut-short scan may be tried again sooner
+const DEADLINE_MS = 35_000;              // no new connections after this; hosts stop a request at 60 seconds
 const VISITOR_LIMIT = [5, 300];          // scans per visitor per window (seconds)
 const GLOBAL_LIMIT = [40, 300];          // scans overall per window
 export const MAX_BODY = 8192;
 
 const used = new Map();     // challenge -> expiry
 const hits = new Map();     // visitor -> timestamps
-const cache = new Map();    // target -> [storedAt, result]
+const cache = new Map();    // target -> [storedAt, result, seconds to keep it]
+const running = new Map();  // target -> promise of its result
 let fallbackSecret = null;
 
 function config(env) {
@@ -90,6 +94,16 @@ function overLimit(key, [count, window], now) {
   return false;
 }
 
+/** Who a limit counts: one IPv4 address, or a whole IPv6 network (/64), since every home and server has one of those. */
+export function visitor(ip) {
+  const text = String(ip).toLowerCase().split('%')[0], v4 = /(?:^|:)(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (v4) return v4[1];
+  if (!text.includes(':')) return text;
+  const [head, tail] = text.split('::').map((part) => part.split(':').filter(Boolean));
+  const groups = tail ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head;
+  return groups.slice(0, 4).map((g) => Number.parseInt(g, 16).toString(16)).join(':');
+}
+
 async function turnstileOk(secret, token, ip) {
   try {
     const resp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
@@ -106,7 +120,7 @@ function sameOrigin(headers) {
 }
 
 /** Forget cached results and counters (tests). */
-export function reset() { used.clear(); hits.clear(); cache.clear(); }
+export function reset() { used.clear(); hits.clear(); cache.clear(); running.clear(); }
 
 /**
  * method, headers (lower-case keys), body (string), clientIp, env (settings),
@@ -120,7 +134,7 @@ export async function handle({ method, headers = {}, body = '', clientIp = 'unkn
     const info = { instant: true, challenge: await newChallenge(cfg.secret), difficulty: cfg.difficulty, protocols: cfg.protocols,
       cache_minutes: CACHE_TTL / 60, valid_seconds: CHALLENGE_TTL, turnstile_sitekey: '', captcha_id: '', captcha_image: '' };
     if (cfg.turnstileSecret && cfg.turnstileSitekey) info.turnstile_sitekey = cfg.turnstileSitekey;
-    else [info.captcha_id, info.captcha_image] = await captcha.create(cfg.secret);
+    else [info.captcha_id, info.captcha_image] = await captcha.create(cfg.secret, info.challenge);
     return reply(200, info);
   }
   if (method !== 'POST') return reply(405, { error: 'Method not allowed.' });
@@ -142,9 +156,9 @@ export async function handle({ method, headers = {}, body = '', clientIp = 'unkn
 
   const now = Date.now() / 1000;
   const cached = cache.get(key);
-  if (cached && now - cached[0] < CACHE_TTL) return reply(200, { result: cached[1], cached: true });
+  if (cached && now - cached[0] < cached[2]) return reply(200, { result: cached[1], cached: true });
 
-  if (overLimit(`ip:${clientIp}`, VISITOR_LIMIT, now)) return reply(429, { error: 'Too many scans from your address. Try again in a few minutes.' });
+  if (overLimit(`ip:${visitor(clientIp)}`, VISITOR_LIMIT, now)) return reply(429, { error: 'Too many scans from your address. Try again in a few minutes.' });
   let problem = await checkWork(cfg.secret, data.challenge, data.nonce, cfg.difficulty, now);
   if (problem) return reply(403, { error: problem });
   if (cfg.turnstileSecret && cfg.turnstileSitekey) {
@@ -152,15 +166,19 @@ export async function handle({ method, headers = {}, body = '', clientIp = 'unkn
       return reply(403, { error: 'Human verification failed. Reload the page and try again.' });
     }
   } else {
-    // One guess per image: the proof-of-work puzzle issued with it is already spent.
-    problem = await captcha.verify(cfg.secret, data.captcha_id, data.captcha, CHALLENGE_TTL, now);
+    // One guess per image: it is tied to the puzzle issued with it, which is now spent.
+    problem = await captcha.verify(cfg.secret, data.captcha_id, data.captcha, data.challenge, CHALLENGE_TTL, now);
     if (problem) return reply(403, { error: problem, captcha_failed: true });
   }
-  if (overLimit('all', GLOBAL_LIMIT, now)) return reply(429, { error: 'The scanner is busy. Try again in a few minutes.' });
-
-  const result = await scanner(net, key, { timeoutMs: 6000, allowPrivate: cfg.allowPrivate });
+  let job = running.get(key);
+  if (!job) {
+    if (overLimit('all', GLOBAL_LIMIT, now)) return reply(429, { error: 'The scanner is busy. Try again in a few minutes.' });
+    job = scanner(net, key, { timeoutMs: 6000, deadlineMs: DEADLINE_MS, allowPrivate: cfg.allowPrivate }).finally(() => running.delete(key));
+    running.set(key, job);
+  }
+  const result = await job;
   if (result.refused) return reply(400, { error: 'That host does not resolve to a public address.' });
-  cache.set(key, [now, result]);
-  for (const [k, v] of cache) if (now - v[0] > CACHE_TTL) cache.delete(k);
+  cache.set(key, [now, result, result.status === 'ok' && !result.truncated ? CACHE_TTL : RETRY_TTL]);
+  for (const [k, v] of cache) if (now - v[0] > v[2]) cache.delete(k);
   return reply(200, { result, cached: false });
 }

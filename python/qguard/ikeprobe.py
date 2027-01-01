@@ -18,6 +18,7 @@ Authentication happens in the encrypted IKE_AUTH exchange and is not visible.
 import os
 import socket
 import struct
+import time
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, x448, x25519
@@ -218,7 +219,12 @@ class Prober:
                 self.packets += 1
                 try:
                     sock.send(self.marker + packet)
+                    end = time.monotonic() + self.timeout
                     while True:
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            raise socket.timeout("only stray datagrams")
+                        sock.settimeout(left)
                         data = sock.recv(8192)
                         if self.marker and data[:4] == self.marker:
                             data = data[4:]

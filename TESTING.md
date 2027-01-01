@@ -7,8 +7,8 @@ Last full run: 2026-12-31, version 2.4.0, Node 22.23.5 and Python 3 with OpenSSL
 
 | Suite | File | Tests | Result | Time |
 |---|---|---|---|---|
-| JavaScript | `test/scanner.test.mjs` | 74 in 13 groups | 74 pass, 0 fail, 0 skipped | about 12 s |
-| Python | `python/tests/test_qguard.py` | 72 in 11 classes | 72 pass, 0 fail, 0 skipped | about 18 s |
+| JavaScript | `test/scanner.test.mjs` | 81 in 13 groups | 81 pass, 0 fail, 0 skipped | about 12 s |
+| Python | `python/tests/test_qguard.py` | 73 in 11 classes | 73 pass, 0 fail, 0 skipped | about 18 s |
 | Grader comparison | `tools/parity.py`, `tools/parity.mjs` | 20,000 random results and about 2,000 inventories | 0 differences | about 10 s |
 | ML-KEM and ChaCha20-Poly1305 against Wycheproof | `tools/wycheproof.mjs` | 2,041 | 0 fail, 9 skipped (nonce sizes TLS does not use) | about 2 s plus the download |
 | Inventories against the CycloneDX 1.6 schema | `tools/cbom_schema.py` | 500 of the random inventories | 0 invalid | about 10 s |
@@ -233,7 +233,7 @@ CCM suites, Brainpool curves.
 | grades classical and weak gateways | (a) ecp256 + modp2048; (b) modp1024 with 3DES | (a) both groups found, which needs the `INVALID_KE_PAYLOAD` retry; grade C. (b) grade D. Groups 1 and 22 are found and weak |
 | handles IKEv1, silence and platforms without UDP | Version byte 0x10; a socket that never answers; an adapter with `supportsUdp: false` | "IKEv1" grade D; "no IKEv2 answer"; "needs UDP" |
 
-### 3.6 `web api` (6 tests)
+### 3.6 `web api` (10 tests)
 
 Calls `webapi.handle` directly with a stub scanner that records which targets it was asked to scan.
 Proof-of-work difficulty is lowered to 8 bits so the test can solve it.
@@ -245,6 +245,10 @@ Proof-of-work difficulty is lowered to 8 bits so the test can solve it.
 | refuses bots | Missing `Origin`: 403. Foreign `Origin`: 403. No ticket: "Missing verification". Wrong nonce: "Verification failed". Challenge with one character changed: "Invalid" (signature check). A used challenge on a new target: "already used" |
 | checks the CAPTCHA | Wrong answer: 403 with `captcha_failed`. Lower case with spaces accepted. One-hour-old token: expired. Token signed with another secret: rejected |
 | applies the target policy | Disabled protocol; non-standard port; deny-listed host (403); unparseable target (400); 9000-character target (400); `PUT` (405); scanner reporting a private address; IKE on a platform without UDP |
+| accepts each CAPTCHA image once, for one guess | A solved image with a new puzzle, and a second guess at the same image, are both refused |
+| counts a whole IPv6 network as one visitor | Six addresses of one /64: the sixth is refused. Mapped IPv4 addresses count as IPv4 |
+| shares a running scan and soon retries a failed one | Two visitors, one scan. A failure is kept for one minute, and a crash leaves nothing behind |
+| refuses to run on Vercel without a secret | 503 with the name of the setting |
 | rate limits each visitor | Seven requests from one address: five handled, the sixth and seventh get 429 |
 
 ### 3.7 `grading` (3 tests)
@@ -326,7 +330,7 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | gives settings that fit the server | By recognised software, by mail protocol and port; none for a hosting service or untested software |
 | covers SSH and IKEv2 | OpenSSH gets its setting, other SSH software only the text; IKEv1 is told to move first |
 
-### 3.12 `loopback tls` (16 tests)
+### 3.12 `loopback tls` (19 tests)
 
 | Test | Server | Expected |
 |---|---|---|
@@ -345,6 +349,9 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | scans TLS 1.2-only and TLS 1.3-only servers | `maxVersion` 1.2; `minVersion` 1.3 | The missing version's section is `null`; 1.2-only is grade D with the certificate read from the unencrypted TLS 1.2 flight |
 | finds broken ciphers on a legacy server, also under a connection cap | `ALL:@SECLEVEL=0`, TLS 1.0 to 1.2 | TLS 1.0, 1.1, 1.2 found; "Deprecated protocols"; grade F. Repeated with at most 40 connections (the Workers limit): still F, `ciphers_complete: false`, connection count at or below 40 |
 | scans SMTP with STARTTLS | SMTP mode; `plain` mode | Protocol `starttls`, Postfix banner kept, no HTTP section; without STARTTLS a clear error |
+| does not wait for ever for a server that drips bytes | One byte every 50 ms of a record that never ends | "timeout" |
+| stops in time, and then gives no half answer | Time runs out before, during and after the key exchange part | Failure, failure, and a result that says its last checks are missing |
+| asks a resolver with hiccups again | A temporary DNS error, then "no such name" | The first is asked again, the second is final |
 | reports non-TLS services and closed ports | Plain TCP echo; then the same port closed | "No TLS handshake succeeded"; "TCP connection" error |
 
 ### 3.13 `interception` (3 tests)
@@ -373,7 +380,7 @@ Hand-built results again. Each test starts from a healthy server with grade A an
 | `AdviceTests` (4) | `only_when_ml_kem_is_missing`, `settings_fit_the_server`, `same_groups_everywhere`, `ssh_and_ikev2` | Adds: every TLS setting names the same groups in the same order |
 | `IKETests` (7) | `mlkem_gateway`, `gateway_that_wants_its_cookie_back`, `classical_gateway`, `weak_gateway`, `groups_from_untrusted_parameters`, `ikev1_and_silence`, `cli_requires_opt_in` | Same cases as JavaScript |
 | `GradingTests` (6) | `grades`, `post_quantum_handshake_result`, `feature_checklist`, `mlkem_parameter_set`, `mixed_certificate_chain`, `verdicts` | Adds: draft Kyber only gives C; TLS 1.1 with classical only gives D; pure ML-KEM is `pq_kex` yes and `hybrid` no; a TLS 1.2 server with one non-forward-secret AES-128 suite is `forward_secrecy` partial and `sym256` no |
-| `LoopbackTests` (19) | `default_server`, `post_quantum_handshake`, `large_hello_faults`, `mail_servers_and_unknown_names_are_not_blamed`, `certificate_of_a_server_that_does_not_speak_http`, `lossy_connection_is_not_blamed`, `one_failure_is_not_enough`, `certificate_is_judged_without_the_tls_library`, `lost_web_request_is_repeated`, `other_faults`, `http3_and_other_addresses`, `classical_only_server`, `tls12_only_server`, `tls13_only_server`, `legacy_server`, `smtp_starttls`, `smtp_without_starttls`, `not_tls`, `closed_port` | See below |
+| `LoopbackTests` (20) | `default_server`, `post_quantum_handshake`, `large_hello_faults`, `mail_servers_and_unknown_names_are_not_blamed`, `certificate_of_a_server_that_does_not_speak_http`, `lossy_connection_is_not_blamed`, `one_failure_is_not_enough`, `certificate_is_judged_without_the_tls_library`, `lost_web_request_is_repeated`, `other_faults`, `http3_and_other_addresses`, `classical_only_server`, `tls12_only_server`, `tls13_only_server`, `legacy_server`, `smtp_starttls`, `smtp_without_starttls`, `not_tls`, `server_that_drips_bytes`, `closed_port` | See below |
 
 Differences that matter:
 
@@ -403,6 +410,9 @@ treat them as evidence from one day, not as a standing guarantee.
 | A real `openssl s_server` sending the public-log proof in the handshake | Both scanners read it, over TLS 1.2 and TLS 1.3 |
 | 14 deliberate defects in the new code (7 per language) | All 14 caught |
 | Page in Chromium, 320 to 1920 pixels wide: yes, no, can't tell, SSH, a failed scan, a result saved by 2.3, and a complete scan with CAPTCHA | No script errors, no sideways scrolling. A good result takes about one screen instead of six (computer) or nine (phone) |
+| Attacks on our own web service | Found and fixed before release: a solved CAPTCHA image could be used for more scans and guessed at repeatedly; each address of one IPv6 network counted as a new visitor; a failed scan was repeated from the cache for 30 minutes; three simultaneous requests for a site ran three scans |
+| A server that sends one byte now and then | Both scanners waited for more than 20 seconds without an end in sight. Now 6 seconds (JavaScript) and 20 (Python) with a one-second timeout |
+| 13 deliberate defects in those fixes | All 13 caught |
 | The moving picture on a phone-sized page with the processor slowed four times | A frame takes 2 to 5 ms (median), 15 ms at most in 95% of cases, about 20 frames a second. Nothing is drawn when it is out of sight, and it stands still for visitors who ask for less motion |
 
 ### For version 2.3.0

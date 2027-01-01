@@ -406,6 +406,7 @@ function tlsLimits(result) {
     front ? `${front} answers visitors for this site. Its own connection to the server behind it cannot be seen from outside, and may not be quantum-safe.`
       : 'If a proxy or load balancer answers here, its connection to the servers behind it cannot be seen from outside.',
     'Only this one address was checked. Other names of the same organisation, such as www, login, API and mail servers, can be set up differently.',
+    ...(result.truncated ? ['The scan stopped before its last checks, so some old protocols and weak ciphers may be missing from this result.'] : []),
   ];
 }
 

@@ -27,7 +27,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
 from . import registry
-from .tlsprobe import SCT, ProbeResult, _ext, _is_ip, _parse_server_hello, _recv_exact, _vec
+from .tlsprobe import SCT, ProbeResult, Timed, _ext, _is_ip, _parse_server_hello, _recv_exact, _vec
 
 try:
     from cryptography.hazmat.primitives.asymmetric import mlkem
@@ -187,7 +187,7 @@ def handshake(address, port, host, groups=(0x001D, 0x0017), timeout=8.0, prelude
     hello = _client_hello(host, groups, shares, modern, alpn)
     record = b"\x16\x03\x01" + struct.pack("!H", len(hello)) + hello
     with socket.create_connection((address, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+        sock = Timed(sock, timeout)
         if prelude:
             prelude(sock)
         if split:

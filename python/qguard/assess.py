@@ -476,7 +476,8 @@ def _tls_limits(result):
         "If a proxy or load balancer answers here, its connection to the servers behind it cannot be seen from outside.",
         "Only this one address was checked. Other names of the same organisation, such as www, login, API and mail "
         "servers, can be set up differently.",
-    ]
+    ] + (["The scan stopped before its last checks, so some old protocols and weak ciphers may be missing from this "
+          "result."] if result.get("truncated") else [])
 
 
 SSH_SCOPE = ("current SSH clients", ["Each session is only as safe as the client: older SSH programs fall back to a "

@@ -166,8 +166,10 @@ export function fingerprintStack(headers) {
 }
 
 export class Scanner {
-  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, ownCa = false, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
+  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, ownCa = false, deadlineMs = Infinity, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
     Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, ownCa, userAgent });
+    this.end = Date.now() + deadlineMs;      // hosting platforms kill a request that takes too long
+    this.answered = false;                   // the key exchange part is complete
     this.address = null;
     this.banner = null;
     // Hosting platforms cap outbound connections per request; stay under the cap.
@@ -184,12 +186,14 @@ export class Scanner {
   }
 
   // -- low level ------------------------------------------------------------
-  /** Run `fn` holding one connection slot; null when the connection budget is spent. */
+  late() { return Date.now() > this.end && (this.truncated = this.overdue = true); }
+  /** Run `fn` holding one connection slot; null when the connections or the time are spent. */
   async limited(fn) {
     if (this.budget <= 0) { this.truncated = true; return null; }
+    if (this.late()) return null;
     this.budget--;
     if (this.slots > 0) this.slots--; else await new Promise((go) => this.waiting.push(go));
-    try { return await fn(); } finally {
+    try { return this.late() ? null : await fn(); } finally {
       const next = this.waiting.shift();
       if (next) next(); else this.slots++;
     }
@@ -535,7 +539,10 @@ export class Scanner {
       return result;
     }
     let addrs;
-    try { addrs = await this.net.resolve(this.host); } catch (err) {
+    // Asked twice, unless the answer was that there is no such name: resolvers have hiccups.
+    try {
+      addrs = await this.net.resolve(this.host).catch((err) => { if (err.code === 'ENOTFOUND') throw err; return this.net.resolve(this.host); });
+    } catch (err) {
       result.error = `DNS lookup failed: ${err.code || err.message}`;
       return result;
     }
@@ -587,6 +594,8 @@ export class Scanner {
 
     const [protocols, raw] = await this.protocols();
     result.protocols = protocols;
+    const slow = () => { result.status = 'error'; result.error = 'The server answered too slowly to finish the scan in time'; return done(); };
+    if (this.overdue) return slow();
     if (!Object.values(raw).some(Boolean)) {
       result.error = `No TLS handshake succeeded (${[...new Set(protocols.map((p) => p.detail))].sort().join('; ')})`;
       return result;
@@ -597,11 +606,13 @@ export class Scanner {
     const modern = async () => {
       const [client, completed] = await this.modernClient();
       if (client.version === 'TLS 1.3' && !raw[0x0304]) Object.assign(protocols.at(-1), { supported: raw[0x0304] = true, detail: '' });
+      this.answered = !this.overdue;
       if (!raw[0x0304]) return [client, null, { library: 'qguard (WebCrypto, own ML-KEM)' }, [], null];
       if (client.large_hello !== 'ok') this.reserve += 6;      // the faulty key exchange still has to be confirmed
       const info = await this.tls13(ALL_GROUPS.find((g) => registry.groupName(g) === client.group) ?? null);
       // The handshake comes before the cipher suites: with a connection cap it matters more.
       const shaken = await this.handshake(info, client, completed);
+      this.answered = !this.overdue;
       info.ciphers = await this.suites13(info);
       return [client, info, ...shaken];
     };
@@ -616,6 +627,7 @@ export class Scanner {
       web(),
       this.otherAddresses(addrs),
     ]);
+    if (!this.answered) return slow();       // half an answer about the key exchange could be a wrong one
     if (tls13) tls13.pq_handshake = pqHandshake;
     result.modern_client = client;
     result.tls13 = tls13;

@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from . import assess, certinfo, ikeprobe, quicprobe, registry, sshprobe, starttls, tls13 as tls13mod
-from .tlsprobe import build_client_hello, probe
+from .tlsprobe import Timed, build_client_hello, probe
 
 ALL_GROUPS = list(registry.GROUPS)
 PQ_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] in registry.PQ_KINDS]
@@ -526,9 +526,9 @@ class Scanner:
                 with self._wrap(ctx, ["http/1.1"]) as tls:
                     tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
                                  "Accept: */*\r\nConnection: close\r\n\r\n" % (self.host, USER_AGENT)).encode())
-                    data = b""
+                    data, timed = b"", Timed(tls, self.timeout)
                     while b"\r\n\r\n" not in data and len(data) < 65536:
-                        chunk = tls.recv(4096)
+                        chunk = timed.recv(4096)
                         if not chunk:
                             break
                         data += chunk

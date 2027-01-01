@@ -1448,6 +1448,34 @@ class LoopbackTests(unittest.TestCase):
             plain.close()
         self.assertEqual(r["status"], "error")
 
+    def test_server_that_drips_bytes(self):
+        drip = socket.create_server(("127.0.0.1", 0))
+        started = time.monotonic()
+
+        def serve(conn):
+            try:
+                conn.sendall(b"\x16\x03\x03\x40\x00")        # a record of 16 KB, one byte at a time
+                while time.monotonic() < started + 12:            # ends by itself if the scanner does not give up
+                    time.sleep(0.05)
+                    conn.sendall(b"\x02")
+            except OSError:
+                pass
+            conn.close()
+
+        def accept():
+            try:
+                while True:
+                    threading.Thread(target=serve, args=(drip.accept()[0],), daemon=True).start()
+            except OSError:
+                pass
+        threading.Thread(target=accept, daemon=True).start()
+        try:
+            r = Scanner("127.0.0.1", drip.getsockname()[1], timeout=0.2, allow_private=True).run()
+        finally:
+            drip.close()
+        self.assertIn("No TLS handshake succeeded", r["error"])
+        self.assertLess(time.monotonic() - started, 10)
+
     def test_closed_port(self):
         s = socket.create_server(("127.0.0.1", 0))
         port = s.getsockname()[1]

@@ -40,10 +40,12 @@ export class ClosedError extends Error { constructor(m = 'connection closed by p
 
 /** Buffered reads with a per-operation timeout over a net adapter socket. */
 export class Stream {
-  constructor(sock, timeoutMs) { this.sock = sock; this.timeoutMs = timeoutMs; this.buf = new Uint8Array(0); }
+  // Each read may take timeoutMs, and all of them together twice that: a server that
+  // sends a byte now and then must not hold the connection open for ever.
+  constructor(sock, timeoutMs) { this.sock = sock; this.timeoutMs = timeoutMs; this.end = Date.now() + 2 * timeoutMs; this.buf = new Uint8Array(0); }
   async fill() {
     let timer;
-    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new TimeoutError()), this.timeoutMs); });
+    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new TimeoutError()), Math.max(0, Math.min(this.timeoutMs, this.end - Date.now()))); });
     try {
       const chunk = await Promise.race([this.sock.read(), timeout]);
       if (!chunk) throw new ClosedError();
