@@ -6,23 +6,52 @@
 <title>QGuard: is this site quantum-safe?</title>
 <meta name="description" content="Scans websites for post-quantum TLS: ML-KEM key exchange, TLS versions, cipher suites, certificates and serving stack.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; connect-src 'self' https:; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#020805">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 72'%3E%3Cpath fill='%23e4ffee' d='M32 3C51 3 58 18 57 34 56 53 44 69 32 69 20 69 8 53 7 34 6 18 13 3 32 3Z'/%3E%3Cpath fill='%23087a3c' d='M11 33c6-2 13 0 17 6-6 3-14 3-17-6zM53 33c-6-2-13 0-17 6 6 3 14 3 17-6z'/%3E%3C/svg%3E">
+<link rel="preload" href="fonts/chakra-petch-700.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- The guardian's mask, one face for each answer. -->
+<svg class="sprite" aria-hidden="true">
+  <symbol id="mask-yes" viewBox="0 0 64 72">
+    <path class="face" d="M32 3 C51 3 58 18 57 34 C56 53 44 69 32 69 C20 69 8 53 7 34 C6 18 13 3 32 3 Z"/><path class="shade" d="M7 34 C8 53 20 69 32 69 C20 60 14 44 16 14 C9 19 6 26 7 34 Z"/>
+    <path class="eye" d="M11 33 C17 31 24 33 28 39 C22 42 14 42 11 33 Z M53 33 C47 31 40 33 36 39 C42 42 50 42 53 33 Z"/>
+    <path class="mark" d="M32 9 L37 15 L32 21 L27 15 Z M32 21 V29 M25 56 C29 59 35 59 39 56"/>
+  </symbol>
+  <symbol id="mask-partly" viewBox="0 0 64 72">
+    <path class="face" d="M32 3 C51 3 58 18 57 34 C56 53 44 69 32 69 C20 69 8 53 7 34 C6 18 13 3 32 3 Z"/><path class="shade" d="M7 34 C8 53 20 69 32 69 C20 60 14 44 16 14 C9 19 6 26 7 34 Z"/>
+    <path class="eye" d="M11 33 C17 31 24 33 28 39 C22 42 14 42 11 33 Z"/><path class="mark" d="M38 39 C43 41 48 39 51 35 M25 57 H39"/>
+    <path class="crack" d="M43 5 L39 14 L46 21 L40 29 L45 35 L41 47 L47 55"/>
+  </symbol>
+  <symbol id="mask-no" viewBox="0 0 64 72">
+    <g transform="translate(-3 1) rotate(-5 32 69)"><path class="face" d="M30 3 C12 4 6 19 7 34 C8 53 20 69 30 69 L34 58 L26 49 L33 38 L25 27 L33 16 Z"/>
+      <path class="eye" d="M12 30 L24 42 M24 30 L12 42"/></g>
+    <g transform="translate(5 1) rotate(7 32 69)"><path class="face" d="M33 3 C51 3 58 18 57 34 C56 53 44 69 33 69 L37 58 L29 49 L36 38 L28 27 L36 16 Z"/>
+      <path class="eye" d="M41 30 L53 42 M53 30 L41 42"/></g>
+  </symbol>
+  <clipPath id="cut-a"><path d="M0 0 H64 V23 H0 Z M0 50 H64 V72 H0 Z"/></clipPath><clipPath id="cut-b"><path d="M0 25 H64 V36 H0 Z"/></clipPath><clipPath id="cut-c"><path d="M0 38 H64 V48 H0 Z"/></clipPath>
+  <symbol id="mask-unknown" viewBox="0 0 64 72">
+    <g clip-path="url(#cut-a)"><path class="face" d="M32 3 C51 3 58 18 57 34 C56 53 44 69 32 69 C20 69 8 53 7 34 C6 18 13 3 32 3 Z"/><path class="mark" d="M25 57 H39"/></g>
+    <g transform="translate(7 0)"><g clip-path="url(#cut-b)"><path class="face" d="M32 3 C51 3 58 18 57 34 C56 53 44 69 32 69 C20 69 8 53 7 34 C6 18 13 3 32 3 Z"/><path class="eye" d="M13 29 H28 V36 H13 Z M36 29 H51 V36 H36 Z"/></g></g>
+    <g transform="translate(-6 0)"><g clip-path="url(#cut-c)"><path class="face" d="M32 3 C51 3 58 18 57 34 C56 53 44 69 32 69 C20 69 8 53 7 34 C6 18 13 3 32 3 Z"/><path class="eye" d="M13 38 H28 V43 H13 Z M36 38 H51 V43 H36 Z"/></g></g>
+  </symbol>
+</svg>
 <header class="hero">
+  <canvas id="scene" aria-hidden="true"></canvas>
   <div class="wrap">
-    <p class="eyebrow">QGuard · post-quantum scanner</p>
-    <h1>Is this site quantum-safe?</h1>
-    <p class="lede">Checks whether a server negotiates post-quantum key exchange, which protocol versions,
-      groups and ciphers it accepts, what its certificate is signed with, and what software is serving it.
-      Covers HTTPS and other TLS services, mail STARTTLS, SSH, and IKEv2 VPN gateways.</p>
+    <p class="brand"><svg class="mask yes" aria-hidden="true"><use href="#mask-yes"/></svg>QGuard</p>
+    <h1>Is this site <span>quantum-safe?</span></h1>
+    <p class="lede">Enter a site to see whether its connections are protected against future quantum computers,
+      and what to change if they are not.</p>
     <form id="scan-form" class="scan" autocomplete="off">
       <label for="scan-input">Scan a site</label>
       <div class="scan-row">
         <input id="scan-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off"
-               placeholder="example.com, ssh://host, ike://vpn-host, smtp://mx-host" aria-describedby="scan-help">
+               placeholder="example.com" aria-describedby="scan-help">
         <button id="scan-button" type="submit">Scan</button>
       </div>
+      <p class="hint">Mail, SSH and VPN servers work too: <code>smtp://mail-host</code>, <code>ssh://host</code>, <code>ike://vpn-host</code></p>
       <div id="captcha-row" class="captcha" hidden>
         <img id="captcha-img" width="220" height="76" alt="Verification image with five letters and digits">
         <div>
@@ -37,13 +66,14 @@
       <p id="scan-help" class="help" role="status"></p>
     </form>
   </div>
+  <button id="motion" type="button" class="motion" hidden>Pause</button>
 </header>
 
 <main class="wrap">
   <section id="summary" class="summary" aria-label="Summary"></section>
 
   <section aria-label="Results">
-    <div class="toolbar">
+    <div id="toolbar" class="toolbar" hidden>
       <input id="filter" type="search" placeholder="Filter by host, group, stack..." aria-label="Filter results">
       <div id="chips" class="chips" role="group" aria-label="Filter by verdict"></div>
     </div>
@@ -53,6 +83,22 @@
 
   <section class="about">
     <h2>How to read the results</h2>
+    <ol class="story">
+      <li><svg viewBox="0 0 120 84" aria-hidden="true">
+          <rect x="6" y="10" width="108" height="64" rx="4"/><circle cx="38" cy="38" r="15"/><circle cx="82" cy="38" r="15"/>
+          <path d="M38 23 v9 M38 44 v9 M23 38 h9 M44 38 h9 M82 23 v9 M82 44 v9 M67 38 h9 M88 38 h9 M38 53 H82 M44 74 L50 62 H70 L76 74"/><circle class="hot" cx="102" cy="20" r="3.5"/></svg>
+        <strong>Today</strong> Someone records your encrypted traffic. They cannot read it yet.</li>
+      <li><svg viewBox="0 0 120 84" aria-hidden="true">
+          <path d="M18 8 H102 V14 H18 Z M26 28 H94 V33 H26 Z M34 46 H86 V51 H34 Z M42 62 H78 V66 H42 Z M52 66 H68 V80 H52 Z"/>
+          <path d="M30 14 V28 M44 14 V28 M60 14 V28 M76 14 V28 M90 14 V28 M38 33 C34 38 42 41 38 46 M52 33 C48 38 56 41 52 46 M68 33 C64 38 72 41 68 46 M82 33 C78 38 86 41 82 46 M48 51 V62 M60 51 V62 M72 51 V62 M57 71 H63 M57 75 H63"/></svg>
+        <strong>Some day</strong> A large quantum computer works on the recording.</li>
+      <li class="open"><svg viewBox="0 0 120 84" aria-hidden="true">
+          <rect x="34" y="38" width="52" height="40" rx="3"/><path d="M44 38 V24 C44 4 74 2 78 18"/><circle cx="60" cy="54" r="5"/><path d="M60 59 V68 M92 30 l8 -5 M95 40 h9 M28 30 l-8 -5"/></svg>
+        <strong>Classical key exchange</strong> It opens. Everything in it can be read.</li>
+      <li class="shut"><svg viewBox="0 0 120 84" aria-hidden="true">
+          <rect x="34" y="38" width="52" height="40" rx="3"/><path d="M44 38 V24 C44 4 76 4 76 24 V38"/><circle cx="60" cy="54" r="5"/><path d="M60 59 V68"/></svg>
+        <strong>ML-KEM key exchange</strong> It stays shut.</li>
+    </ol>
     <div class="cols">
       <div>
         <h3>What "quantum-safe" means here</h3>
@@ -77,6 +123,7 @@
           <dt><span class="grade g-B">B</span></dt><dd>Post-quantum key exchange available, but legacy protocols or ciphers, an untrusted certificate, a classical server preference, or a post-quantum handshake that fails hold it back.</dd>
           <dt><span class="grade g-C">C</span></dt><dd>No post-quantum key exchange; otherwise modern TLS 1.3.</dd>
           <dt><span class="grade g-D">D</span></dt><dd>No post-quantum key exchange and a dated setup (no TLS 1.3, TLS 1.0/1.1, weak ciphers).</dd>
+          <dt><span class="grade g-err">?</span></dt><dd>Not graded: something between the scanner and the site answered in its place.</dd>
           <dt><span class="grade g-F">F</span></dt><dd>Broken today: SSL 3.0, no TLS 1.2+, or NULL/export/anonymous ciphers.</dd>
         </dl>
       </div>
@@ -168,6 +215,7 @@
   <a id="foot-json" href="data/results.json">Raw JSON</a>
   <a id="foot-src" hidden>Source</a>
 </footer>
+<script src="scene.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

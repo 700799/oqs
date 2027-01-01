@@ -45,20 +45,23 @@ export function sameText(a, b) {
   return diff === 0;
 }
 
-/** Opaque id binding a timestamp and nonce to the expected answer. */
-export async function sign(secret, answer, now = Date.now() / 1000) {
+/**
+ * Opaque id binding a timestamp and nonce to the expected answer and to the
+ * puzzle issued with the image. The puzzle works once, so the image does too.
+ */
+export async function sign(secret, answer, puzzle = '', now = Date.now() / 1000) {
   const stamp = `${Math.floor(now)}.${hex(random(8))}`;
-  return `${stamp}.${await hmacHex(secret, `captcha:${stamp}:${normalise(answer)}`)}`;
+  return `${stamp}.${await hmacHex(secret, `captcha:${stamp}:${puzzle}:${normalise(answer)}`)}`;
 }
 
-/** null if `answer` matches `captchaId` and it is still fresh; else a reason. */
-export async function verify(secret, captchaId, answer, ttl, now = Date.now() / 1000) {
+/** null if `answer` matches `captchaId`, which is still fresh and came with `puzzle`; else a reason. */
+export async function verify(secret, captchaId, answer, puzzle, ttl, now = Date.now() / 1000) {
   if (typeof captchaId !== 'string' || captchaId.length > 100 || typeof answer !== 'string') return 'Type the characters from the image.';
   const parts = captchaId.split('.');
   if (parts.length !== 3 || !/^\d+$/.test(parts[0])) return 'Invalid verification.';
   const age = now - Number(parts[0]);
   if (!(age >= -5 && age <= ttl)) return 'The image expired. Here is a new one.';
-  const expected = await hmacHex(secret, `captcha:${parts[0]}.${parts[1]}:${normalise(answer)}`);
+  const expected = await hmacHex(secret, `captcha:${parts[0]}.${parts[1]}:${puzzle}:${normalise(answer)}`);
   return sameText(expected, parts[2]) ? null : 'Those characters did not match. Here is a new image.';
 }
 
@@ -132,10 +135,10 @@ export async function render(text) {
 }
 
 /** Returns [captchaId, dataUri]. The answer is not returned anywhere else. */
-export async function create(secret) {
+export async function create(secret, puzzle) {
   const text = randomText();
   const image = await render(text);
   let binary = '';
   for (let i = 0; i < image.length; i += 4096) binary += String.fromCharCode(...image.subarray(i, i + 4096));
-  return [await sign(secret, text), 'data:image/png;base64,' + btoa(binary)];
+  return [await sign(secret, text, puzzle), 'data:image/png;base64,' + btoa(binary)];
 }

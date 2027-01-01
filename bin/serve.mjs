@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { apiScan } from '../src/node-http.js';
 
 const root = fileURLToPath(new URL('../public/', import.meta.url));
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.woff2': 'font/woff2' };
 const port = Number(process.argv[2] || process.env.PORT || 8000), bind = process.argv[3] || '127.0.0.1';
 
 createServer(async (req, res) => {

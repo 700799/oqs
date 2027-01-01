@@ -111,12 +111,13 @@ export async function describe(der) {
   const [notBefore, notAfter] = children(der, validity).map(parseTime);
 
   const san = [];
-  let isCa = false;
+  let isCa = false, sct = false;
   const extBlock = fields.slice(i).find((f) => f.tag === 0xa3);
   if (extBlock) {
     for (const extension of children(der, tlv(der, extBlock.start))) {
       const parts = children(der, extension);
       const id = oid(parts[0].value), octets = parts[parts.length - 1];
+      if (id === '1.3.6.1.4.1.11129.2.4.2') sct = true;
       try {
         const inner = tlv(der, octets.start);
         if (id === '2.5.29.17') {
@@ -140,7 +141,7 @@ export async function describe(der) {
     key_type: keyType, key_bits: keyBits, key_post_quantum: keyPq,
     signature_algorithm: sigPq ?? SIG_NAMES[sigOid] ?? `unknown (${sigOid})`, signature_oid: sigOid,
     signature_post_quantum: Boolean(sigPq),
-    san: san.slice(0, 50), san_count: san.length,
+    san: san.slice(0, 50), san_count: san.length, sct,
     sha256: hex(new Uint8Array(await crypto.subtle.digest('SHA-256', der))),
   };
 }
@@ -164,4 +165,31 @@ export function nameMatches(host, cert) {
     const dot = h.indexOf('.');
     return dot > 0 && h.slice(dot + 1) === name.slice(2);
   });
+}
+
+// Products that open TLS connections to inspect them, by the name they put in the certificates they make up.
+// The Python package has the same list in certinfo.py.
+const INSPECTORS = [
+  ['zscaler', 'Zscaler'], ['fortinet', 'Fortinet'], ['fortigate', 'Fortinet'], ['palo alto', 'Palo Alto Networks'], ['netskope', 'Netskope'],
+  ['goskope', 'Netskope'], ['blue coat', 'Blue Coat'], ['cisco umbrella', 'Cisco Umbrella'], ['sophos', 'Sophos'], ['check point', 'Check Point'],
+  ['watchguard', 'WatchGuard'], ['sonicwall', 'SonicWall'], ['barracuda', 'Barracuda'], ['forcepoint', 'Forcepoint'], ['websense', 'Forcepoint'],
+  ['iboss', 'iboss'], ['securly', 'Securly'], ['lightspeed', 'Lightspeed Systems'], ['cloudflare for teams', 'Cloudflare Gateway'],
+  ['gateway ca - cloudflare', 'Cloudflare Gateway'], ['kaspersky', 'Kaspersky'], ['avast', 'Avast'], ['avg web/mail', 'AVG'], ['eset ssl', 'ESET'],
+  ['bitdefender', 'Bitdefender'], ['adguard', 'AdGuard'], ['mitmproxy', 'mitmproxy'], ['fiddler', 'Fiddler'], ['charles proxy', 'Charles Proxy'],
+  ['portswigger', 'Burp Suite'],
+];
+
+/**
+ * Did something between the scanner and the site answer in its place? Such a box
+ * makes up a certificate for the right name, but cannot put it in the public logs
+ * that browsers require of every public certificate authority. `logged`: proof of
+ * that came with the handshake. `ownCa`: the site is expected to use a certificate
+ * authority of its own, so only a known product counts.
+ * Returns { issuer, product } or null.
+ */
+export function interception(leaf, host, logged, ownCa) {
+  if (!leaf || leaf.error || leaf.self_signed || logged || leaf.sct || !nameMatches(host, leaf)) return null;
+  const issuer = leaf.issuer.toLowerCase(), product = INSPECTORS.find(([needle]) => issuer.includes(needle))?.[1] ?? null;
+  if (!product && (ownCa || Date.parse(leaf.not_after) < Date.now())) return null;
+  return { issuer: leaf.issuer_cn || leaf.issuer, product };
 }

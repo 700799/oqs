@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from . import sshratings
 from .tls13 import Classical, mlkem
+from .tlsprobe import Timed
 
 # OpenSSH 10 client preference order: the first entry the server also lists wins.
 CLIENT_KEX_ORDER = [
@@ -252,7 +253,7 @@ def _try_kex(sock, banner, lists, payload):
 def _visit(address, port, timeout):
     """Read banner and KEXINIT, then try the exchange. Returns (info, lists or None, pq_handshake)."""
     with socket.create_connection((address, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
+        sock = Timed(sock, timeout)
         banner = read_banner(sock)
         version, product = software(banner)
         info = {"banner": banner.strip()[:200], "protocol_version": version, "software": product[:120]}

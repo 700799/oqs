@@ -17,15 +17,16 @@ const oid = (hex) => der(0x06, Buffer.from(hex, 'hex'));
 const utc = (date) => der(0x17, Buffer.from(date.toISOString().replace(/[-:T]/g, '').slice(2, 14) + 'Z'));
 
 /** ECDSA P-256 certificate for `name`, self-signed unless `issuer` names someone else; returns PEM key and cert. */
-export function makeCert(name = 'localhost', { days = 30, issuer = name } = {}) {
+export function makeCert(name = 'localhost', { days = 30, issuer = name, sct = false } = {}) {
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const algorithm = der(0x30, oid('2a8648ce3d040302'));                              // ecdsa-with-SHA256
   const dn = (cn) => der(0x30, der(0x31, der(0x30, oid('550403'), der(0x0c, Buffer.from(cn)))));
   const now = Date.now();
   const san = der(0x30, oid('551d11'), der(0x04, der(0x30, der(0x82, Buffer.from(name)))));
+  const logged = sct ? der(0x30, oid('2b06010401d679020402'), der(0x04, der(0x04, Buffer.from('proof')))) : Buffer.alloc(0);
   const tbs = der(0x30, der(0xa0, der(0x02, Buffer.from([2]))), der(0x02, Buffer.concat([Buffer.from([1]), crypto.randomBytes(8)])),
-    algorithm, dn(issuer), der(0x30, utc(new Date(now - 86400e3)), utc(new Date(now + days * 86400e3))), dn(name),
-    publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, der(0x30, san)));
+    algorithm, dn(issuer), der(0x30, utc(new Date(now - 40 * 86400e3)), utc(new Date(now + days * 86400e3))), dn(name),
+    publicKey.export({ type: 'spki', format: 'der' }), der(0xa3, der(0x30, san, logged)));
   const signature = crypto.sign('sha256', tbs, privateKey);
   const cert = der(0x30, tbs, algorithm, der(0x03, Buffer.from([0]), signature));
   return {

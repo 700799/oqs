@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from . import assess, certinfo, ikeprobe, quicprobe, registry, sshprobe, starttls, tls13 as tls13mod
-from .tlsprobe import build_client_hello, probe
+from .tlsprobe import Timed, build_client_hello, probe
 
 ALL_GROUPS = list(registry.GROUPS)
 PQ_GROUPS = [g for g in ALL_GROUPS if registry.GROUPS[g][1] in registry.PQ_KINDS]
@@ -155,16 +155,17 @@ def _text(exc):
 
 
 class Scanner:
-    def __init__(self, host, port=None, timeout=8.0, workers=4, allow_private=False, proto="tls"):
+    def __init__(self, host, port=None, timeout=8.0, workers=4, allow_private=False, proto="tls", own_ca=False):
         self.proto = proto
         self.port = port or DEFAULT_PORTS[proto]
         self.host, self.timeout = host, timeout
         # Mail servers throttle bursts of connections; go easier on them.
         self.workers = 2 if proto in starttls.PROTOCOLS else workers
-        self.allow_private = allow_private
+        self.allow_private, self.own_ca = allow_private, own_ca
         self.address = None
         self.banner = None
         self.alpn = ["h2", "http/1.1"]   # emptied when the server turns out not to speak HTTP
+        self.logged = False       # proof that the certificate is publicly logged came with a handshake
         self.public_keys = []     # every ephemeral Diffie-Hellman value the server sent, to spot reuse
 
     def _prelude(self, sock):
@@ -266,6 +267,7 @@ class Scanner:
             info["ciphers"].append(desc)
             remaining.remove(res.cipher)
             certs = certs or res.certs
+            self.logged = self.logged or res.sct
             if version == 0x0303:
                 info["downgrade_marker"] = bool(info["downgrade_marker"] or res.marker)
             if res.kex_curve is not None and info["default_curve"] is None:
@@ -302,6 +304,7 @@ class Scanner:
             return self._exchange(**options)
         if got["server_public"]:
             self.public_keys.append(got["server_public"])
+        self.logged = self.logged or got["sct"]
         return got
 
     def modern_client(self):
@@ -523,9 +526,9 @@ class Scanner:
                 with self._wrap(ctx, ["http/1.1"]) as tls:
                     tls.sendall(("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
                                  "Accept: */*\r\nConnection: close\r\n\r\n" % (self.host, USER_AGENT)).encode())
-                    data = b""
+                    data, timed = b"", Timed(tls, self.timeout)
                     while b"\r\n\r\n" not in data and len(data) < 65536:
-                        chunk = tls.recv(4096)
+                        chunk = timed.recv(4096)
                         if not chunk:
                             break
                         data += chunk
@@ -623,6 +626,8 @@ class Scanner:
             cert["trust_error"] = certinfo.problem(cert["chain"][0], self.host)
             cert["trusted"] = False if cert["trust_error"] else None
         cert["source"] = "handshake" if ders else ("TLS 1.2 flight" if certs else None)
+        cert["interception"] = certinfo.interception((cert["chain"] or [None])[0], self.host, self.logged,
+                                                     self.own_ca or not is_public_address(self.address))
         result["connection"] = conn
         result["certificate"] = cert
         result["http"] = self.http() if self.proto == "tls" and self.alpn else None
@@ -703,10 +708,10 @@ def fingerprint_stack(headers):
     return found
 
 
-def scan(target, timeout=8.0, allow_private=False):
+def scan(target, timeout=8.0, allow_private=False, own_ca=False):
     proto, host, port = parse_target(target)
     try:
-        return Scanner(host, port, timeout=timeout, allow_private=allow_private, proto=proto).run()
+        return Scanner(host, port, timeout=timeout, allow_private=allow_private, proto=proto, own_ca=own_ca).run()
     except Exception as exc:  # never let one host abort a batch
         return {"target": target_key(proto, host, port), "host": host, "port": port, "status": "error",
                 "protocol": family(proto), "service": SERVICE_LABELS[proto],

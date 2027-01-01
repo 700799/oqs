@@ -17,7 +17,7 @@
 
 import { ALERTS, SIG_SCHEMES, VERSIONS, cipherName, groupName } from './registry.js';
 import { Reader, Stream, ascii, concat, equal, random, u16, vec } from './bytes.js';
-import { alpnExt, ext, isIp, parseServerHello, newResult, sigAlgsExt, sniExt } from './tlsprobe.js';
+import { SCT, alpnExt, ext, isIp, parseServerHello, newResult, sigAlgsExt, sniExt } from './tlsprobe.js';
 import * as chacha from './chacha.js';
 import * as mlkem from './mlkem.js';
 
@@ -107,6 +107,7 @@ function clientHello(host, groups, shares, modern, alpn) {
   if (modern) exts.push(ext(11, vec(Uint8Array.of(0), 1)), ext(23, new Uint8Array(0)), ext(0xff01, Uint8Array.of(0)));
   exts.push(sigAlgsExt(modern ? MODERN_SIGNATURES : undefined));
   if (alpn?.length) exts.push(alpnExt(alpn));
+  exts.push(ext(SCT, new Uint8Array(0)));
   exts.push(ext(43, vec(concat(u16(0x0304), modern ? u16(0x0303) : new Uint8Array(0)), 1)));
   exts.push(ext(45, vec(Uint8Array.of(1), 1)));
   exts.push(ext(51, vec(concat(...groups.filter((g) => shares[g]).map((g) => concat(u16(g), vec(shares[g].pub, 2)))), 2)));
@@ -120,7 +121,7 @@ function clientHello(host, groups, shares, modern, alpn) {
 const failure = (message, facts = {}) => Object.assign(new Error(message), facts);
 
 /**
- * Returns { certs: Uint8Array[], alpn, cipher, group, groupCode, serverPublic, signatureScheme, version }.
+ * Returns { certs: Uint8Array[], alpn, cipher, group, groupCode, serverPublic, signatureScheme, sct, version }.
  * Throws when the server cannot complete TLS 1.3 with one of `groups`.
  *
  * modern: send a browser's ClientHello instead. The server may then also answer
@@ -159,7 +160,7 @@ export async function fetchCertificates(net, address, port, host, { timeoutMs = 
     const sh = newResult();
     parseServerHello(serverHello.subarray(4), sh);
     const out = { certs: [], alpn: null, cipher: cipherName(sh.cipher), group: sh.group === null ? null : groupName(sh.group), groupCode: sh.group,
-      serverPublic: null, signatureScheme: null, version: 'TLSv1.3' };
+      serverPublic: null, signatureScheme: null, sct: false, version: 'TLSv1.3' };
     if (sh.version !== 0x0304) {
       if (modern) return { ...out, version: VERSIONS.get(sh.version) ?? 'unknown' };
       throw new Error('server did not negotiate TLS 1.3');
@@ -235,7 +236,11 @@ export async function fetchCertificates(net, address, port, host, { timeoutMs = 
         } else if (mtype === 11) {                                    // Certificate
           body.vec(1);
           const list = new Reader(body.vec(3));
-          while (list.left >= 3) { out.certs.push(list.vec(3).slice()); list.vec(2); }
+          while (list.left >= 3) {
+            out.certs.push(list.vec(3).slice());
+            const extras = new Reader(list.vec(2));
+            while (extras.left >= 4) { const type = extras.u16(), data = extras.vec(2); if (type === SCT && data.length > 2) out.sct = true; }
+          }
         } else if (mtype === 15) {                                    // CertificateVerify
           const scheme = body.u16();
           out.signatureScheme = SIG_SCHEMES.get(scheme) ?? '0x' + scheme.toString(16).padStart(4, '0');

@@ -1,9 +1,10 @@
 # QGuard
 
 A web page where you type a host and press **Scan** to see whether it is
-quantum-safe: which protocol versions it accepts, whether it negotiates
-post-quantum (ML-KEM) key exchange, which groups and ciphers it supports, what
-its certificate is signed with, and what software is serving it.
+quantum-safe. The answer is a plain yes, partly or no, with the reason and the
+setting that fixes it. Folded away below are the measurements: protocol
+versions, post-quantum (ML-KEM) key exchange, groups, ciphers, certificate and
+server software.
 
 Written in plain modern JavaScript with no dependencies. The same code runs on
 Cloudflare Workers, Vercel, Node, and in GitLab CI. The scanner is also
@@ -73,7 +74,33 @@ Environment variables (Worker: `[vars]` in `wrangler.toml` or `wrangler secret p
 | `SCAN_DIFFICULTY` | Proof-of-work difficulty in bits (default 16) |
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET` | Use Cloudflare Turnstile instead of the built-in image CAPTCHA |
 
+## Where a scan comes from
+
+Straight from the server that runs the page (Vercel, Cloudflare, your own) or the
+CI job. There is no relay, proxy or third-party scanning service in between, and
+that is on purpose: a relay sees and can change the traffic, so its answer would
+not be proof of anything. Two consequences:
+
+* A site that blocks the host's addresses cannot be scanned from there. Use the
+  command line from another network for a second opinion.
+* A Cloudflare Worker cannot open connections to sites behind Cloudflare. Vercel
+  or your own server can, so prefer those for a public scanner.
+
+Lost connections are tried again, and so are failed DNS lookups and up to four
+addresses. A server that answers too slowly cannot hold a scan open: each
+connection has a time limit, and the web version stops a scan after 35 seconds.
+If the key exchange was not fully measured by then, it reports a failure
+instead of half an answer.
+
 ## Bot and abuse protection
+
+Nothing on the public internet is bot-proof. These measures make abuse slow and
+expensive, and keep it from hurting the sites that are scanned.
+
+**Before you open the page to the public,** do two things that the code cannot
+do by itself: switch on Turnstile (the two settings above), because programs can
+read the built-in image, and add a rate-limit rule for `/api/scan` in the host's
+firewall, because the limits below are counted per running instance.
 
 Applied to every scan request from the page, in this order:
 
@@ -82,12 +109,13 @@ Applied to every scan request from the page, in this order:
 * **Target policy:** host names only, each protocol's standard ports only (so it
   is not a port prober), `denylist.txt` (subdomains included), and only the
   protocol families in `PUBLIC_PROTOCOLS`.
-* **Rate limits:** 5 scans per visitor and 40 overall per five minutes.
+* **Rate limits:** 5 scans per visitor and 40 overall per five minutes. A whole
+  IPv6 network (/64) counts as one visitor.
 * **Proof of work:** the browser must solve a signed, single-use puzzle that
   expires in ten minutes; about a second for a person, expensive in bulk.
 * **CAPTCHA:** the visitor types five characters from a generated, distorted
-  image (`src/captcha.js`). Built in: no account, no third party, one guess per
-  image. It stops casual bots; it will not stop someone running OCR, and it is
+  image (`src/captcha.js`). Built in: no account, no third party. An image
+  belongs to one puzzle, so it is good for one guess and one scan. It stops casual bots; it will not stop someone running OCR, and it is
   not usable without sight. For a stronger and accessible check, set the two
   Turnstile settings and Cloudflare Turnstile replaces the image.
 * **Public addresses only:** a target is refused unless it resolves to a globally
@@ -95,7 +123,8 @@ Applied to every scan request from the page, in this order:
   link-local or cloud metadata addresses. The check is made on the address
   actually connected to.
 * **Cache:** a repeat scan of the same host within 30 minutes returns the stored
-  result.
+  result (one minute after a failed scan). People who ask for the same host at
+  the same time share one scan.
 * **Identifiable:** the single HTTP request carries a `qguard` User-Agent.
 * **Output handling:** the page renders server-supplied strings as text only.
 
@@ -222,6 +251,46 @@ of them.
 | SSH: post-quantum hybrid, ML-KEM hybrid, post-quantum host key | The same protections for SSH sessions and host identity |
 | IKEv2: ML-KEM additional key exchange (RFC 9370), intermediate exchange (RFC 9242), PPK (RFC 8784) | Quantum-safe keying for IPsec tunnels |
 
+### The answer, and what it leaves out
+
+| Answer | Meaning |
+| --- | --- |
+| Yes | Current browsers (or SSH or VPN clients) get a post-quantum key exchange. Older ones may not |
+| Partly | ML-KEM is offered, but some or all current clients do not get it, or other connections can be broken today |
+| No | Every connection uses a classical key exchange |
+| Can't tell | Something between the scanner and the site answered in its place |
+
+**Can't tell** protects against a false "yes". Company networks, antivirus
+programs and proxies open TLS connections to inspect them, and a scan from such
+a network measures them, not the site. They make up a certificate for the site,
+which cannot carry proof of being in the public certificate logs (RFC 6962) that
+browsers require of every public certificate authority. When a certificate for
+the right name on a public address lacks that proof, the scan gives no grade and
+names the issuer. If a site is meant to use a certificate authority of its own,
+pass `--own-ca`. Internal addresses are exempt.
+
+Every result also lists what a scan from outside cannot show: the connection
+from a CDN or load balancer to the servers behind it, and other host names of
+the same organisation. In JSON these are `assessment.answer` and
+`assessment.limits`.
+
+### Command line
+
+```
+www.wikipedia.org                  A   Yes, for current browsers    kex=X25519MLKEM768           tls=1.2/1.3
+ssh://old.example.com              C   No                           kex=curve25519-sha256
+    Why: Every session uses a classical key exchange, so a session recorded today could be decrypted later by a quantum computer.
+    - No post-quantum key exchange
+    Fix: Use SSH software that offers mlkem768x25519-sha256 and put that method first. Clients that do not know it still connect with a classical one.
+      OpenSSH, sshd_config (needs OpenSSH 9.9 or later; the default since 10.0):
+        KexAlgorithms ^mlkem768x25519-sha256
+```
+
+`--brief` prints one line per target. The exit code is 0 when every target was
+scanned, whatever its grade, 1 when at least one could not be (unreachable,
+refused, or intercepted), and 2 when there was nothing to scan or an option is
+wrong. `--ignore-errors` turns 1 into 0.
+
 ### Grades
 
 | Grade | Meaning |
@@ -232,6 +301,7 @@ of them.
 | C | No post-quantum key exchange; otherwise modern TLS 1.3 |
 | D | No post-quantum key exchange and a dated setup |
 | F | Broken today: SSL 3.0, no TLS 1.2+, NULL/export/anonymous ciphers, or RSA or DH keys under 1024 bits |
+| ? | Not graded: something else answered in place of the site |
 
 A server with ML-KEM gets a B instead of an A when:
 
@@ -293,6 +363,9 @@ with its abuse controls. Open it from a checkout with Jupyter; it needs
 
 ### Limits
 
+* An interception is recognised by what the box leaves out of its certificate. One
+  that copied the site's public-log proof into a made-up certificate would not
+  be noticed: the proof is looked for, its signature is not checked.
 * HTTP/3 is asked which group it picks; its handshake is not completed.
 * The full scan covers one IP address per host. Up to three others are asked
   one question each, and nodes behind the same address may still differ.
@@ -376,7 +449,7 @@ src/worker.js          Cloudflare Worker entry point (wrangler.toml)
 api/scan.js            Vercel function (vercel.json)
 bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
-public/                the page; public/cbom.js writes the CycloneDX inventory
+public/                the page; scene.js draws the picture, cbom.js writes the CycloneDX inventory
 python/                the qguard package for PyPI (command line and library)
 tools/                 checks (graders agree, Wycheproof, CycloneDX schema) and the SSH ratings generator
 targets.txt            hosts scanned on every GitLab run
@@ -397,4 +470,5 @@ denylist.txt           hosts never scanned
 
 ## Licence
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. The font in `public/fonts` is [Chakra Petch](https://github.com/m4rc1e/Chakra-Petch), under
+the SIL Open Font License (`public/fonts/OFL.txt`).

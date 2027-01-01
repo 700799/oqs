@@ -1,0 +1,27 @@
+# Well-known public servers for tools/public_sites.py: one ordinary scan each, no faults provoked.
+cloudflare.com
+www.google.com
+github.com
+gitlab.com
+www.wikipedia.org
+www.mozilla.org
+www.apple.com
+www.microsoft.com
+www.amazon.com
+www.facebook.com
+www.netflix.com
+www.paypal.com
+www.reddit.com
+www.linkedin.com
+www.python.org
+pypi.org
+www.debian.org
+letsencrypt.org
+signal.org
+www.bbc.co.uk
+stackoverflow.com
+pq.cloudflareresearch.com
+smtp://smtp.gmail.com:587
+imaps://imap.gmail.com
+ssh://github.com
+ssh://gitlab.com

@@ -13,7 +13,7 @@ import * as quicprobe from './quicprobe.js';
 import { MODERN_GROUPS, canHandshake, fetchCertificates, isPostQuantumHandshake } from './tls13.js';
 import { hex } from './bytes.js';
 
-export const VERSION = '2.3.0';
+export const VERSION = '2.4.0';
 const ALL_GROUPS = [...registry.GROUPS.keys()];
 const isPq = (g) => registry.PQ_KINDS.includes(registry.groupKind(g));
 const PQ_GROUPS = ALL_GROUPS.filter(isPq);
@@ -166,8 +166,10 @@ export function fingerprintStack(headers) {
 }
 
 export class Scanner {
-  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
-    Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, userAgent });
+  constructor(net, { proto = 'tls', host, port, timeoutMs = 8000, allowPrivate = false, ownCa = false, deadlineMs = Infinity, userAgent = `qguard/${VERSION} (TLS configuration check)` }) {
+    Object.assign(this, { net, proto, host, port: port || DEFAULT_PORTS[proto], timeoutMs, allowPrivate, ownCa, userAgent });
+    this.end = Date.now() + deadlineMs;      // hosting platforms kill a request that takes too long
+    this.answered = false;                   // the key exchange part is complete
     this.address = null;
     this.banner = null;
     // Hosting platforms cap outbound connections per request; stay under the cap.
@@ -177,18 +179,21 @@ export class Scanner {
     this.slots = proto in starttls.PROTOCOLS ? 2 : Math.min(net.maxParallel ?? 4, 4);
     this.waiting = [];
     this.alpn = ['h2', 'http/1.1'];    // emptied when the server turns out not to speak HTTP
+    this.logged = false;     // proof that the certificate is publicly logged came with a handshake
     this.publicKeys = [];    // every ephemeral Diffie-Hellman value the server sent, to spot reuse
     this.prelude = proto in starttls.PROTOCOLS
       ? async (stream) => { this.banner = (await starttls.upgrade(stream, proto)) || this.banner; } : null;
   }
 
   // -- low level ------------------------------------------------------------
-  /** Run `fn` holding one connection slot; null when the connection budget is spent. */
+  late() { return Date.now() > this.end && (this.truncated = this.overdue = true); }
+  /** Run `fn` holding one connection slot; null when the connections or the time are spent. */
   async limited(fn) {
     if (this.budget <= 0) { this.truncated = true; return null; }
+    if (this.late()) return null;
     this.budget--;
     if (this.slots > 0) this.slots--; else await new Promise((go) => this.waiting.push(go));
-    try { return await fn(); } finally {
+    try { return this.late() ? null : await fn(); } finally {
       const next = this.waiting.shift();
       if (next) next(); else this.slots++;
     }
@@ -314,6 +319,7 @@ export class Scanner {
       info.ciphers.push(registry.describeCipher(res.cipher));
       remaining = remaining.filter((c) => c !== res.cipher);
       if (!certs.length) certs = res.certs;
+      if (res.sct) this.logged = true;
       if (version === 0x0303) info.downgrade_marker = Boolean(info.downgrade_marker || res.marker);
       if (res.kexCurve != null && info.default_curve === null) info.default_curve = registry.groupName(res.kexCurve);
       if (res.dhBits && (info.dh_bits === null || res.dhBits < info.dh_bits)) info.dh_bits = res.dhBits;
@@ -347,6 +353,7 @@ export class Scanner {
     }
     if (!got) throw Object.assign(new Error('connection budget spent'), { unknown: true });
     if (got.serverPublic) this.publicKeys.push(hex(got.serverPublic));
+    if (got.sct) this.logged = true;
     return got;
   }
 
@@ -532,7 +539,10 @@ export class Scanner {
       return result;
     }
     let addrs;
-    try { addrs = await this.net.resolve(this.host); } catch (err) {
+    // Asked twice, unless the answer was that there is no such name: resolvers have hiccups.
+    try {
+      addrs = await this.net.resolve(this.host).catch((err) => { if (err.code === 'ENOTFOUND') throw err; return this.net.resolve(this.host); });
+    } catch (err) {
       result.error = `DNS lookup failed: ${err.code || err.message}`;
       return result;
     }
@@ -584,6 +594,8 @@ export class Scanner {
 
     const [protocols, raw] = await this.protocols();
     result.protocols = protocols;
+    const slow = () => { result.status = 'error'; result.error = 'The server answered too slowly to finish the scan in time'; return done(); };
+    if (this.overdue) return slow();
     if (!Object.values(raw).some(Boolean)) {
       result.error = `No TLS handshake succeeded (${[...new Set(protocols.map((p) => p.detail))].sort().join('; ')})`;
       return result;
@@ -594,11 +606,13 @@ export class Scanner {
     const modern = async () => {
       const [client, completed] = await this.modernClient();
       if (client.version === 'TLS 1.3' && !raw[0x0304]) Object.assign(protocols.at(-1), { supported: raw[0x0304] = true, detail: '' });
+      this.answered = !this.overdue;
       if (!raw[0x0304]) return [client, null, { library: 'qguard (WebCrypto, own ML-KEM)' }, [], null];
       if (client.large_hello !== 'ok') this.reserve += 6;      // the faulty key exchange still has to be confirmed
       const info = await this.tls13(ALL_GROUPS.find((g) => registry.groupName(g) === client.group) ?? null);
       // The handshake comes before the cipher suites: with a connection cap it matters more.
       const shaken = await this.handshake(info, client, completed);
+      this.answered = !this.overdue;
       info.ciphers = await this.suites13(info);
       return [client, info, ...shaken];
     };
@@ -613,6 +627,7 @@ export class Scanner {
       web(),
       this.otherAddresses(addrs),
     ]);
+    if (!this.answered) return slow();       // half an answer about the key exchange could be a wrong one
     if (tls13) tls13.pq_handshake = pqHandshake;
     result.modern_client = client;
     result.tls13 = tls13;
@@ -622,7 +637,8 @@ export class Scanner {
     if (!conn.version && legacy[0]?.ciphers.length) Object.assign(conn, { version: legacy[0].version, cipher: legacy[0].ciphers[0].name });
     const chain = await x509.describeChain(certs);
     result.connection = conn;
-    result.certificate = { chain, ...this.trust(chain, platform), source: ders.length ? 'handshake' : certs.length ? 'TLS 1.2 flight' : null };
+    result.certificate = { chain, ...this.trust(chain, platform), source: ders.length ? 'handshake' : certs.length ? 'TLS 1.2 flight' : null,
+      interception: x509.interception(chain[0], this.host, this.logged, this.ownCa || !isPublicAddress(this.address)) };
     result.http = http;
     result.http3 = http3;
     result.other_addresses = others;
