@@ -402,7 +402,8 @@ treat them as evidence from one day, not as a standing guarantee.
 | The same check from the development machine, behind a gateway that inspects traffic | All four websites tried were flagged as intercepted, by both scanners. **2.3 and earlier graded the gateway as the site**: `github.com` got an A, while the real one gave a classical X25519 and a C |
 | A real `openssl s_server` sending the public-log proof in the handshake | Both scanners read it, over TLS 1.2 and TLS 1.3 |
 | 14 deliberate defects in the new code (7 per language) | All 14 caught |
-| Page in Chromium, 1280 and 390 pixels wide, light and dark: yes, no, can't tell, SSH, a failed scan and a result saved by 2.3 | No script errors, no sideways scrolling. A good result takes about one screen instead of six (computer) or nine (phone) |
+| Page in Chromium, 320 to 1920 pixels wide: yes, no, can't tell, SSH, a failed scan, a result saved by 2.3, and a complete scan with CAPTCHA | No script errors, no sideways scrolling. A good result takes about one screen instead of six (computer) or nine (phone) |
+| The moving picture on a phone-sized page with the processor slowed four times | A frame takes 2 to 5 ms (median), 15 ms at most in 95% of cases, about 20 frames a second. Nothing is drawn when it is out of sight, and it stands still for visitors who ask for less motion |
 
 ### For version 2.3.0
 

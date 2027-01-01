@@ -22,6 +22,17 @@
     return el;
   }
 
+  // The guardian's mask from index.html, with the face for this answer.
+  function mask(answer) {
+    var ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg"), use = document.createElementNS(ns, "use");
+    svg.setAttribute("class", "mask " + answer); svg.setAttribute("aria-hidden", "true");
+    use.setAttribute("href", "#mask-" + answer);
+    svg.appendChild(use);
+    return svg;
+  }
+  // What the picture behind the form shows: "busy", an answer, or nothing.
+  function mood(name) { if (name) document.documentElement.dataset.scan = name; else delete document.documentElement.dataset.scan; }
+
   function tag(text, cls) { return h("span", { class: "tag" + (cls ? " " + cls : ""), text: text }); }
   function gradeClass(g) { return "g-" + (g === "A+" ? "Ap" : !g || g === "?" ? "err" : g); }
   function fmtDate(iso) {
@@ -148,7 +159,7 @@
     }
     // First the answer, the reason and the fix; everything measured is folded away below.
     var a = r.assessment, said = answerOf(r);
-    body.appendChild(h("div", { class: "answer " + said.value }, h("strong", { text: said.text }), h("p", { text: a.summary })));
+    body.appendChild(h("div", { class: "answer " + said.value }, mask(said.value), h("div", null, h("strong", { text: said.text }), h("p", { text: a.summary }))));
     var problems = a.findings.filter(function (f) { return f.severity === "bad" || f.severity === "warn"; });
     var notes = a.findings.filter(function (f) { return problems.indexOf(f) === -1; });
     if (said.value === "unknown") { notes = problems.slice(1).concat(notes); problems = problems.slice(0, 1); }
@@ -558,9 +569,9 @@
         return;
       }
     }
-    direct.busy = true; $("scan-button").disabled = true;
+    direct.busy = true; $("scan-button").disabled = true; mood("busy");
     setHelp("Preparing scan of " + target + "...");
-    var done = function () { direct.busy = false; $("scan-button").disabled = false; };
+    var done = function () { direct.busy = false; $("scan-button").disabled = false; mood(""); };
     solve(info.challenge, info.difficulty)
       .then(function (nonce) {
         setHelp("Scanning " + target + "... this usually takes 5 to 30 seconds.");
@@ -582,7 +593,7 @@
           return;
         }
         var r = out.data.result;
-        addResult(r);
+        addResult(r); mood(r.status === "ok" ? answerOf(r).value : "");
         setHelp(r.status === "ok" ? "Scan of " + r.target + " finished" + (out.data.cached ? " (result from the last 30 minutes)." : ".")
           : "Could not scan " + r.target + ": " + (r.error || "unknown error"), r.status !== "ok");
         showTarget(r.target);

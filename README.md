@@ -421,7 +421,7 @@ src/worker.js          Cloudflare Worker entry point (wrangler.toml)
 api/scan.js            Vercel function (vercel.json)
 bin/qguard.mjs        command line scanner
 bin/serve.mjs          page + live scanning on one machine
-public/                the page; public/cbom.js writes the CycloneDX inventory
+public/                the page; scene.js draws the picture, cbom.js writes the CycloneDX inventory
 python/                the qguard package for PyPI (command line and library)
 tools/                 checks (graders agree, Wycheproof, CycloneDX schema) and the SSH ratings generator
 targets.txt            hosts scanned on every GitLab run
@@ -442,4 +442,5 @@ denylist.txt           hosts never scanned
 
 ## Licence
 
-MIT. See `LICENSE`.
+MIT. See `LICENSE`. The font in `public/fonts` is [Chakra Petch](https://github.com/m4rc1e/Chakra-Petch), under
+the SIL Open Font License (`public/fonts/OFL.txt`).
