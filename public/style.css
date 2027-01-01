@@ -127,7 +127,7 @@ main > section:first-of-type + section { padding-top: 24px; }
 .finding .sev { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
   padding-top: 3px; width: 3.4em; }
 .finding strong { display: block; }
-.finding p { margin: 2px 0 0; font-size: .9rem; color: var(--muted); overflow-wrap: anywhere; }
+.finding p { margin: 2px 0 0; font-size: .9rem; color: #d3e2d9; overflow-wrap: anywhere; }
 .finding.good { background: var(--good-bg); border-color: var(--good); } .finding.good .sev { color: var(--good); }
 .finding.info { background: var(--info-bg); border-color: var(--info); } .finding.info .sev { color: var(--info); }
 .finding.warn { background: var(--warn-bg); border-color: var(--warn); } .finding.warn .sev { color: var(--warn); }
